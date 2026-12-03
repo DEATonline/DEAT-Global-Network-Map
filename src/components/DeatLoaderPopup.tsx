@@ -2,15 +2,16 @@ import React from 'react';
 import { Plane } from 'lucide-react';
 import { DISCORD_INVITE_URL, DiscordIcon } from './DiscordWelcomeModal';
 
-export const DEAT_LOADER_URL = 'https://github.com/DEATonline/DEAT-Loader/archive/refs/tags/v2.0.zip';
 export const PILOPS_COMPANY_URL = 'https://pilops.com/en/app/companies/cmukfezophtjtk00iecgiq8n1';
 
 interface DeatLoaderPopupProps {
   hidden?: boolean;
+  onOpenLoaderGuide: () => void;
 }
 
-interface QuickActionLink {
-  href: string;
+interface QuickActionItem {
+  href?: string;
+  action?: 'loader-guide';
   label: string;
   bgClass: string;
   shadowClass: string;
@@ -18,9 +19,9 @@ interface QuickActionLink {
   icon: React.ReactNode;
 }
 
-const QUICK_LINKS: QuickActionLink[] = [
+const QUICK_LINKS: QuickActionItem[] = [
   {
-    href: DEAT_LOADER_URL,
+    action: 'loader-guide',
     label: 'Get DEAT LOADER',
     bgClass: 'bg-[#EE1C25] hover:bg-[#d8161f]',
     shadowClass: 'shadow-[0_8px_20px_-6px_rgba(238,28,37,0.55),0_2px_8px_rgba(0,0,0,0.2)]',
@@ -52,7 +53,7 @@ const QUICK_LINKS: QuickActionLink[] = [
   },
 ];
 
-export function DeatLoaderPopup({ hidden = false }: DeatLoaderPopupProps) {
+export function DeatLoaderPopup({ hidden = false, onOpenLoaderGuide }: DeatLoaderPopupProps) {
   if (hidden) return null;
 
   return (
@@ -60,28 +61,52 @@ export function DeatLoaderPopup({ hidden = false }: DeatLoaderPopupProps) {
       aria-label="DEAT quick links"
       className="fixed top-[74px] left-4 sm:top-[84px] sm:left-7 z-20 flex flex-col items-start gap-2.5"
     >
-      {QUICK_LINKS.map((item) => (
-        <a
-          key={item.label}
-          href={item.href}
-          target="_blank"
-          rel="noopener noreferrer"
-          aria-label={item.label}
-          title={item.label}
-          className={`group inline-flex h-11 items-center overflow-hidden rounded-full text-white ring-1 ring-inset ${item.ringClass} ${item.bgClass} ${item.shadowClass} transition-[background-color,transform,box-shadow] duration-200 ease-out active:scale-[0.97] motion-reduce:transition-none`}
-        >
-          <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center">
-            {item.icon}
-          </span>
-          <span className="grid grid-cols-[0fr] group-hover:grid-cols-[1fr] group-focus-visible:grid-cols-[1fr] transition-[grid-template-columns] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none">
-            <span className="overflow-hidden">
-              <span className="block pr-4 text-xs font-bold tracking-tight whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity duration-150 motion-reduce:transition-none">
-                {item.label}
+      {QUICK_LINKS.map((item) => {
+        const sharedClassName = `group inline-flex h-11 items-center overflow-hidden rounded-full text-white ring-1 ring-inset ${item.ringClass} ${item.bgClass} ${item.shadowClass} transition-[background-color,transform,box-shadow] duration-200 ease-out active:scale-[0.97] motion-reduce:transition-none cursor-pointer`;
+        const innerContent = (
+          <>
+            <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center">
+              {item.icon}
+            </span>
+            <span className="grid grid-cols-[0fr] group-hover:grid-cols-[1fr] group-focus-visible:grid-cols-[1fr] transition-[grid-template-columns] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none">
+              <span className="overflow-hidden">
+                <span className="block pr-4 text-xs font-bold tracking-tight whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity duration-150 motion-reduce:transition-none">
+                  {item.label}
+                </span>
               </span>
             </span>
-          </span>
-        </a>
-      ))}
+          </>
+        );
+
+        if (item.action === 'loader-guide') {
+          return (
+            <button
+              key={item.label}
+              type="button"
+              onClick={onOpenLoaderGuide}
+              aria-label={item.label}
+              title={item.label}
+              className={sharedClassName}
+            >
+              {innerContent}
+            </button>
+          );
+        }
+
+        return (
+          <a
+            key={item.label}
+            href={item.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={item.label}
+            title={item.label}
+            className={sharedClassName}
+          >
+            {innerContent}
+          </a>
+        );
+      })}
     </nav>
   );
 }

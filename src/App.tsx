@@ -56,6 +56,7 @@ import {
 import { AuthModal } from './components/AuthModal';
 import { ChangelogModal, EDIT_MODE_VERSION } from './components/ChangelogModal';
 import { DiscordWelcomeModal } from './components/DiscordWelcomeModal';
+import { DeatLoaderInstallModal } from './components/DeatLoaderInstallModal';
 import { NetworkEditorModal } from './components/NetworkEditorModal';
 import { ToastContainer } from './components/ToastContainer';
 
@@ -202,6 +203,9 @@ export default function App() {
 
   // First-time visitor Discord welcome modal state
   const [discordModalOpen, setDiscordModalOpen] = useState(false);
+
+  // DEAT Loader install guide modal state
+  const [loaderModalOpen, setLoaderModalOpen] = useState(false);
 
   // Toasts
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
@@ -422,7 +426,16 @@ export default function App() {
           target.tagName === 'SELECT');
 
       if (e.key === 'Escape') {
-        if (editorOpen || authOpen || publishSandboxOpen || pendingImport || changelogOpen) return;
+        if (
+          editorOpen ||
+          authOpen ||
+          publishSandboxOpen ||
+          pendingImport ||
+          changelogOpen ||
+          loaderModalOpen
+        ) {
+          return;
+        }
         if (pinPickerActive) {
           setPinPickerActive(false);
           setEditorOpen(true);
@@ -451,6 +464,7 @@ export default function App() {
         !publishSandboxOpen &&
         !pendingImport &&
         !changelogOpen &&
+        !loaderModalOpen &&
         !inInput
       ) {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
@@ -489,6 +503,7 @@ export default function App() {
     publishSandboxOpen,
     pendingImport,
     changelogOpen,
+    loaderModalOpen,
     pinPickerActive,
     sandboxMode,
     sandboxPendingOrigin,
@@ -1665,6 +1680,7 @@ export default function App() {
       {/* DEAT LOADER Attention Pop-Up (Top-Left Inset) */}
       <DeatLoaderPopup
         hidden={sandboxMode || pinPickerActive || Boolean(selectedAirport || selectedRouteObj)}
+        onOpenLoaderGuide={() => setLoaderModalOpen(true)}
       />
 
       {/* Public Station & Flight Sector Inspector Panel */}
@@ -1827,6 +1843,12 @@ export default function App() {
       <DiscordWelcomeModal
         open={discordModalOpen}
         onClose={handleCloseDiscordModal}
+      />
+
+      {/* DEAT Loader Install Guide Pop-Up */}
+      <DeatLoaderInstallModal
+        open={loaderModalOpen}
+        onClose={() => setLoaderModalOpen(false)}
       />
 
       {/* Admin Email/Password Sign-In Modal */}
