@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, Crosshair, ExternalLink, X } from 'lucide-react';
+import { AlertTriangle, ArrowLeftRight, Crosshair, ExternalLink, X } from 'lucide-react';
 import { Airport, DEFAULT_ROUTE_COLOR, RouteSector } from '../types/network';
 import {
   calculateGreatCircleNm,
@@ -15,10 +15,12 @@ interface InspectorPanelProps {
   selectedAirport: Airport | null;
   selectedRoute: RouteSector | null;
   selectedRouteKey?: string | null;
+  routeReversed?: boolean;
   allAirports: Airport[];
   allRoutes: RouteSector[];
   onSelectAirport: (airport: Airport) => void;
   onSelectRoute: (route: RouteSector, routeKey: string) => void;
+  onToggleReverseRoute?: () => void;
   onFocusAirport: (airport: Airport) => void;
   onClose: () => void;
 }
@@ -27,10 +29,12 @@ export function InspectorPanel({
   selectedAirport,
   selectedRoute,
   selectedRouteKey,
+  routeReversed = false,
   allAirports,
   allRoutes,
   onSelectAirport,
   onSelectRoute,
+  onToggleReverseRoute,
   onFocusAirport,
   onClose,
 }: InspectorPanelProps) {
@@ -166,8 +170,10 @@ export function InspectorPanel({
 
   // Flight Route Inspector
   if (selectedRoute) {
-    const src = airportMap.get(selectedRoute.origin);
-    const dst = airportMap.get(selectedRoute.dest);
+    const effectiveOrigin = routeReversed ? selectedRoute.dest : selectedRoute.origin;
+    const effectiveDest = routeReversed ? selectedRoute.origin : selectedRoute.dest;
+    const src = airportMap.get(effectiveOrigin);
+    const dst = airportMap.get(effectiveDest);
     const distNm = src && dst ? calculateGreatCircleNm(src, dst) : 0;
     const estTime = estimateFlightTime(distNm);
     const routeBannerColor = isValidHexColor(selectedRoute.color)
@@ -176,8 +182,8 @@ export function InspectorPanel({
     const isLightBanner = isLightHexColor(routeBannerColor);
     const bannerArcStroke = isLightBanner ? '#12161f' : '#ffffff';
     const simbriefUrl = `https://dispatch.simbrief.com/options/custom?orig=${encodeURIComponent(
-      selectedRoute.origin,
-    )}&dest=${encodeURIComponent(selectedRoute.dest)}`;
+      effectiveOrigin,
+    )}&dest=${encodeURIComponent(effectiveDest)}`;
 
     const indexedActiveRoutes = allRoutes
       .map((route, idx) => ({
@@ -249,22 +255,44 @@ export function InspectorPanel({
                   isLightBanner ? 'text-[#12161f]' : 'text-white'
                 }`}
               >
-                {src ? formatCityName(src.city) : selectedRoute.origin} →{' '}
-                {dst ? formatCityName(dst.city) : selectedRoute.dest}
+                {src ? formatCityName(src.city) : effectiveOrigin} →{' '}
+                {dst ? formatCityName(dst.city) : effectiveDest}
               </h2>
             </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Close inspector"
-              className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors shrink-0 ${
-                isLightBanner
-                  ? 'bg-black/10 text-[#12161f]/85 hover:bg-black/18 hover:text-[#12161f]'
-                  : 'bg-white/18 text-white/95 hover:bg-white/28 hover:text-white'
-              }`}
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onToggleReverseRoute && (
+                <button
+                  type="button"
+                  onClick={onToggleReverseRoute}
+                  aria-pressed={routeReversed}
+                  title="Reverse route direction"
+                  aria-label="Reverse route direction"
+                  className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+                    isLightBanner
+                      ? 'bg-black/10 text-[#12161f]/85 hover:bg-black/18 hover:text-[#12161f]'
+                      : 'bg-white/18 text-white/95 hover:bg-white/28 hover:text-white'
+                  }`}
+                >
+                  <ArrowLeftRight
+                    className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                      routeReversed ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Close inspector"
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+                  isLightBanner
+                    ? 'bg-black/10 text-[#12161f]/85 hover:bg-black/18 hover:text-[#12161f]'
+                    : 'bg-white/18 text-white/95 hover:bg-white/28 hover:text-white'
+                }`}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         </div>
 
@@ -289,7 +317,7 @@ export function InspectorPanel({
             <div className="border-r border-b border-black/[0.05] dark:border-white/[0.07] px-3 py-2.5">
               <div className="text-[10.5px] font-medium text-[var(--ink-muted)]">City Pair</div>
               <div className="mt-0.5 font-mono text-[13px] font-semibold tabular-nums text-[var(--ink)]">
-                {selectedRoute.origin}–{selectedRoute.dest}
+                {effectiveOrigin}–{effectiveDest}
               </div>
             </div>
             <div className="border-b border-black/[0.05] dark:border-white/[0.07] px-3 py-2.5">

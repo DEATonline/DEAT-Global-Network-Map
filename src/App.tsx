@@ -171,6 +171,7 @@ export default function App() {
   const [selectedAirportIcao, setSelectedAirportIcao] = useState<string | null>(null);
   const [selectedRouteKey, setSelectedRouteKey] = useState<string | null>(null);
   const [selectedRouteObj, setSelectedRouteObj] = useState<RouteSector | null>(null);
+  const [selectedRouteReversed, setSelectedRouteReversed] = useState(false);
 
   // Redesigned Sandbox Workspace state (strictly local & admin-only)
   const [sandboxMode, setSandboxMode] = useState(false);
@@ -453,6 +454,7 @@ export default function App() {
           setSelectedAirportIcao(null);
           setSelectedRouteKey(null);
           setSelectedRouteObj(null);
+          setSelectedRouteReversed(false);
         }
         return;
       }
@@ -748,8 +750,8 @@ export default function App() {
 
     const match =
       exactCandidates.find(({ route }) => matchesExtras(route)) ??
-      exactCandidates[0] ??
       reverseCandidates.find(({ route }) => matchesExtras(route)) ??
+      exactCandidates[0] ??
       reverseCandidates[0];
 
     deepLinkAppliedRef.current = true;
@@ -759,9 +761,14 @@ export default function App() {
     const dst = activeApMap.get(match.route.dest.toUpperCase());
     if (!src || !dst) return;
 
+    const shouldReverse =
+      match.route.origin.toUpperCase() !== target.origin ||
+      match.route.dest.toUpperCase() !== target.dest;
+
     setSelectedAirportIcao(null);
     setSelectedRouteKey(`${match.route.origin}->${match.route.dest}#${match.sourceIndex}`);
     setSelectedRouteObj(match.route);
+    setSelectedRouteReversed(shouldReverse);
 
     deepLinkRafRef.current.r1 = window.requestAnimationFrame(() => {
       deepLinkRafRef.current.r2 = window.requestAnimationFrame(() => {
@@ -844,6 +851,7 @@ export default function App() {
     setSelectedAirportIcao(null);
     setSelectedRouteKey(null);
     setSelectedRouteObj(null);
+    setSelectedRouteReversed(false);
   }, []);
 
   const handleToggleOverlay = useCallback((key: keyof AdminOverlayState) => {
@@ -975,6 +983,7 @@ export default function App() {
       setSelectedAirportIcao(airport.icao);
       setSelectedRouteKey(null);
       setSelectedRouteObj(null);
+      setSelectedRouteReversed(false);
     },
     [
       sandboxMode,
@@ -1013,6 +1022,7 @@ export default function App() {
       setSelectedAirportIcao(null);
       setSelectedRouteKey(routeKey);
       setSelectedRouteObj(route);
+      setSelectedRouteReversed(false);
     },
     [sandboxMode, sandboxTool, updateSandboxNetwork, pushToast],
   );
@@ -1035,6 +1045,7 @@ export default function App() {
         setSelectedAirportIcao(airport.icao);
         setSelectedRouteKey(null);
         setSelectedRouteObj(null);
+        setSelectedRouteReversed(false);
       }
     },
     [sandboxMode],
@@ -1689,18 +1700,22 @@ export default function App() {
           selectedAirport={selectedAirport}
           selectedRoute={selectedRouteObj}
           selectedRouteKey={selectedRouteKey}
+          routeReversed={selectedRouteReversed}
           allAirports={networkData.airports}
           allRoutes={networkData.routes}
           onSelectAirport={(ap) => {
             setSelectedAirportIcao(ap.icao);
             setSelectedRouteKey(null);
             setSelectedRouteObj(null);
+            setSelectedRouteReversed(false);
           }}
           onSelectRoute={(route, key) => {
             setSelectedAirportIcao(null);
             setSelectedRouteKey(key);
             setSelectedRouteObj(route);
+            setSelectedRouteReversed(false);
           }}
+          onToggleReverseRoute={() => setSelectedRouteReversed((r) => !r)}
           onFocusAirport={(ap) => mapRef.current?.flyToAirport(ap)}
           onClose={clearInspector}
         />
