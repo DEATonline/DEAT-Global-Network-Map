@@ -11,11 +11,13 @@ const PORT = Number(process.env.PORT) || 3000;
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const DIST_DIR = path.resolve(__dirname, 'dist');
 
-const METAR_CACHE_TTL_MS = 60_000;
-const METAR_STALE_TTL_MS = 15 * 60_000;
-const METAR_CACHE_MAX_ENTRIES = 250;
+const METAR_CACHE_TTL_MS = 5 * 60_000;
+const METAR_STALE_TTL_MS = 30 * 60_000;
+const METAR_CACHE_MAX_ENTRIES = 500;
 const AWC_TIMEOUT_MS = 5_000;
-const VATSIM_TIMEOUT_MS = 5_000;
+const VATSIM_TIMEOUT_MS = 10_000;
+const VATSIM_BULK_TTL_MS = 10 * 60_000;
+const VATSIM_BULK_STALE_TTL_MS = 60 * 60_000;
 
 interface MetarResult {
   metar: MetarReport | null;
@@ -28,8 +30,16 @@ interface CachedMetarEntry {
   result: MetarResult;
 }
 
+interface ServerVatsimBulkCache {
+  expiresAt: number;
+  staleUntil: number;
+  rawByIcao: Map<string, string>;
+}
+
 const metarCache = new Map<string, CachedMetarEntry>();
 const inFlightMetarRequests = new Map<string, Promise<MetarResult>>();
+let vatsimBulkCache: ServerVatsimBulkCache | null = null;
+let vatsimBulkInFlight: Promise<ServerVatsimBulkCache> | null = null;
 
 function pruneMetarCache(now: number): void {
   for (const [key, entry] of metarCache.entries()) {
@@ -138,26 +148,80 @@ async function fetchFromAviationWeather(icao: string): Promise<MetarResult> {
   };
 }
 
-async function fetchFromVatsim(icao: string): Promise<MetarResult> {
-  const fallbackUrl = new URL(`https://metar.vatsim.net/${encodeURIComponent(icao)}`);
-  const res = await fetch(fallbackUrl.toString(), {
-    headers: {
-      Accept: 'text/plain',
-      'User-Agent': 'DEAT-Global-Route-Network/1.0',
-    },
-    signal: AbortSignal.timeout(VATSIM_TIMEOUT_MS),
+function parseVatsimBulkLines(rawText: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/);
+    const first = parts[0]?.toUpperCase() ?? '';
+    let code = '';
+    if (first === 'METAR' || first === 'SPECI') {
+      const second = parts[1]?.toUpperCase() ?? '';
+      if (ICAO_REGEX.test(second)) code = second;
+    } else if (ICAO_REGEX.test(first)) {
+      code = first;
+    }
+    if (code) {
+      map.set(code, line);
+    }
+  }
+  return map;
+}
+
+async function getVatsimBulkSnapshot(): Promise<ServerVatsimBulkCache> {
+  const now = Date.now();
+  if (vatsimBulkCache && vatsimBulkCache.expiresAt > now) {
+    return vatsimBulkCache;
+  }
+  if (vatsimBulkInFlight) {
+    return vatsimBulkInFlight;
+  }
+
+  const req = (async () => {
+    try {
+      const res = await fetch('https://metar.vatsim.net/all', {
+        headers: {
+          Accept: 'text/plain',
+          'User-Agent': 'DEAT-Global-Route-Network/1.0',
+        },
+        signal: AbortSignal.timeout(VATSIM_TIMEOUT_MS),
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || contentType.includes('text/html')) {
+        throw new Error(`VATSIM bulk METAR HTTP ${res.status}`);
+      }
+      const rawText = await res.text();
+      const rawByIcao = parseVatsimBulkLines(rawText);
+      if (rawByIcao.size === 0) {
+        throw new Error('VATSIM bulk METAR feed returned no stations');
+      }
+      const finishedAt = Date.now();
+      const snapshot: ServerVatsimBulkCache = {
+        expiresAt: finishedAt + VATSIM_BULK_TTL_MS,
+        staleUntil: finishedAt + VATSIM_BULK_STALE_TTL_MS,
+        rawByIcao,
+      };
+      vatsimBulkCache = snapshot;
+      return snapshot;
+    } catch (err) {
+      if (vatsimBulkCache && vatsimBulkCache.staleUntil > Date.now()) {
+        return vatsimBulkCache;
+      }
+      throw err;
+    }
+  })().finally(() => {
+    vatsimBulkInFlight = null;
   });
 
-  if (res.status === 204 || res.status === 404) {
-    return { metar: null, source: 'metar.vatsim.net' };
-  }
+  vatsimBulkInFlight = req;
+  return req;
+}
 
-  if (!res.ok) {
-    throw new Error(`VATSIM METAR HTTP ${res.status}`);
-  }
-
-  const rawText = (await res.text()).trim();
-  const metar = rawText ? parseRawMetar(rawText, icao) : null;
+async function fetchFromVatsim(icao: string): Promise<MetarResult> {
+  const snapshot = await getVatsimBulkSnapshot();
+  const rawLine = snapshot.rawByIcao.get(icao);
+  const metar = rawLine ? parseRawMetar(rawLine, icao) : null;
   return { metar, source: 'metar.vatsim.net' };
 }
 
@@ -188,7 +252,7 @@ async function handleMetarRequest(req: Request, res: Response): Promise<void> {
   const now = Date.now();
   const cached = metarCache.get(icao);
   if (!bypassCache && cached && cached.expiresAt > now) {
-    res.setHeader('Cache-Control', 'public, max-age=60');
+    res.setHeader('Cache-Control', 'public, max-age=180');
     res.json(cached.result);
     return;
   }
@@ -211,7 +275,7 @@ async function handleMetarRequest(req: Request, res: Response): Promise<void> {
       result,
     });
 
-    res.setHeader('Cache-Control', 'public, max-age=60');
+    res.setHeader('Cache-Control', 'public, max-age=180');
     res.json(result);
   } catch {
     if (cached && cached.staleUntil > now) {

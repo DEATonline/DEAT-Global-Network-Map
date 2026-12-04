@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, CloudSun, Copy, RefreshCw } from 'lucide-react';
 import {
   fetchMetar,
@@ -8,6 +8,7 @@ import {
   formatMetarTempDew,
   formatMetarVisibility,
   formatMetarWind,
+  MetarRateLimitError,
   MetarReport,
 } from '../utils/metarUtils';
 
@@ -27,21 +28,36 @@ export function MetarCard({ icao }: MetarCardProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const controllerRef = useRef<AbortController | null>(null);
+  const hasMetarRef = useRef(false);
 
   const loadMetar = useCallback(
-    async (bypassCache: boolean, signal?: AbortSignal) => {
+    async (bypassCache: boolean) => {
+      controllerRef.current?.abort();
+      const controller = new AbortController();
+      controllerRef.current = controller;
+
       setLoading(true);
       setError(null);
       try {
-        const result = await fetchMetar(icao, { signal, bypassCache });
-        if (signal?.aborted) return;
+        const result = await fetchMetar(icao, { signal: controller.signal, bypassCache });
+        if (controller.signal.aborted) return;
+        hasMetarRef.current = result !== null;
         setMetar(result);
       } catch (err) {
-        if (signal?.aborted) return;
+        if (controller.signal.aborted) return;
+        if (bypassCache && hasMetarRef.current) {
+          return;
+        }
+        hasMetarRef.current = false;
         setMetar(null);
-        setError('Unable to load live METAR.');
+        setError(
+          err instanceof MetarRateLimitError
+            ? 'Weather service temporarily busy. Try again shortly.'
+            : 'Unable to load live METAR.',
+        );
       } finally {
-        if (!signal?.aborted) {
+        if (!controller.signal.aborted) {
           setLoading(false);
         }
       }
@@ -50,11 +66,14 @@ export function MetarCard({ icao }: MetarCardProps) {
   );
 
   useEffect(() => {
-    const controller = new AbortController();
+    hasMetarRef.current = false;
     setMetar(null);
     setCopied(false);
-    loadMetar(false, controller.signal);
-    return () => controller.abort();
+    loadMetar(false);
+    return () => {
+      controllerRef.current?.abort();
+      controllerRef.current = null;
+    };
   }, [loadMetar]);
 
   const handleCopyRaw = async () => {
