@@ -104,6 +104,14 @@ const PREVIEW_SLOTS_STORAGE_KEY = 'deat_preview_slots_v1';
 const DARK_MODE_STORAGE_KEY = 'deat_dark_mode';
 const DISCORD_WELCOME_SEEN_KEY = 'deat_welcome_guide_seen_v2';
 
+const DEFAULT_ADMIN_OVERLAYS: AdminOverlayState = {
+  showLiveRoutes: false,
+  showSandboxRoutes: true,
+  showAirportCounts: false,
+  showAllAirports: false,
+  hideUnusedAirports: false,
+};
+
 function loadPreviewNetwork(): NetworkData {
   try {
     const raw = localStorage.getItem(PREVIEW_STORAGE_KEY);
@@ -200,12 +208,9 @@ export default function App() {
   });
 
   // Admin-only map overlays
-  const [adminOverlays, setAdminOverlays] = useState<AdminOverlayState>({
-    showLiveRoutes: true,
-    showSandboxRoutes: true,
-    showAirportCounts: false,
-    showAllAirports: false,
-  });
+  const [adminOverlays, setAdminOverlays] = useState<AdminOverlayState>(() => ({
+    ...DEFAULT_ADMIN_OVERLAYS,
+  }));
 
   // Public inspector selection state
   const [selectedAirportIcao, setSelectedAirportIcao] = useState<string | null>(null);
@@ -415,12 +420,7 @@ export default function App() {
         setSandboxPendingOrigin(null);
         setSandboxSelection(null);
         setPublishSandboxOpen(false);
-        setAdminOverlays({
-          showLiveRoutes: true,
-          showSandboxRoutes: true,
-          showAirportCounts: false,
-          showAllAirports: false,
-        });
+        setAdminOverlays({ ...DEFAULT_ADMIN_OVERLAYS });
       }
     });
 
@@ -812,6 +812,7 @@ export default function App() {
   // Filter helper applied cleanly to activeDataset (and matching filters on Live Overlay)
   const { filteredRoutes, visibleAirports, airportByIcao } = useMemo(() => {
     const includeAll = Boolean(isAdminUnlocked && adminOverlays.showAllAirports);
+    const hideUnused = Boolean(isAdminUnlocked && adminOverlays.hideUnusedAirports);
     const baseAirports = includeAll ? activeDataset.airports : activeAirportsAll;
     const map = new Map(baseAirports.map((a) => [a.icao, a]));
     const hasAcFilter = filters.aircraftTypes.size > 0;
@@ -842,7 +843,15 @@ export default function App() {
       filters.type === 'ALL' &&
       !hasAcFilter;
 
-    if (includeAll || noFiltersActive) {
+    if (hideUnused) {
+      matchedRoutes.forEach(({ route }) => {
+        visIcaos.add(route.origin);
+        visIcaos.add(route.dest);
+      });
+      if (sandboxMode && sandboxPendingOrigin && map.has(sandboxPendingOrigin)) {
+        visIcaos.add(sandboxPendingOrigin);
+      }
+    } else if (includeAll || noFiltersActive) {
       baseAirports.forEach((a) => {
         if (filters.continent === 'ALL' || a.continent === filters.continent) {
           visIcaos.add(a.icao);
@@ -873,6 +882,9 @@ export default function App() {
   }, [
     isAdminUnlocked,
     adminOverlays.showAllAirports,
+    adminOverlays.hideUnusedAirports,
+    sandboxMode,
+    sandboxPendingOrigin,
     activeDataset,
     activeAirportsAll,
     filters,
@@ -1128,12 +1140,7 @@ export default function App() {
     setSandboxDefaultCargoHopping(false);
     setSandboxPinOrigin(false);
     setSandboxChainLegs(false);
-    setAdminOverlays({
-      showLiveRoutes: true,
-      showSandboxRoutes: true,
-      showAirportCounts: false,
-      showAllAirports: false,
-    });
+    setAdminOverlays({ ...DEFAULT_ADMIN_OVERLAYS });
     setFilters({
       hub: 'ALL',
       continent: 'ALL',
@@ -1210,12 +1217,7 @@ export default function App() {
       if (isStagingWorkspace && stagingDoc) {
         setStagingBaseRevision(stagingDoc.revision);
       }
-      setAdminOverlays((prev) => ({
-        ...prev,
-        showAirportCounts: true,
-        showSandboxRoutes: true,
-        showAllAirports: true,
-      }));
+      setAdminOverlays({ ...DEFAULT_ADMIN_OVERLAYS });
       setSandboxTool('draw');
       setSandboxPendingOrigin(null);
       setSandboxSelection(null);
@@ -2245,12 +2247,7 @@ export default function App() {
     setSandboxMode(false);
     setSandboxSelection(null);
     setPublishSandboxOpen(false);
-    setAdminOverlays({
-      showLiveRoutes: true,
-      showSandboxRoutes: true,
-      showAirportCounts: false,
-      showAllAirports: false,
-    });
+    setAdminOverlays({ ...DEFAULT_ADMIN_OVERLAYS });
     pushToast('info', 'Signed out of admin session.');
   };
 

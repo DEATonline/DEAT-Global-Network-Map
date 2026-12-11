@@ -51,6 +51,7 @@ export interface AdminOverlayState {
   showSandboxRoutes: boolean;
   showAirportCounts: boolean;
   showAllAirports: boolean;
+  hideUnusedAirports: boolean;
 }
 
 export interface NetworkDiffSummary {

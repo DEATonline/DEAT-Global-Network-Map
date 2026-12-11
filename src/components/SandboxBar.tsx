@@ -7,6 +7,7 @@ import {
   Download,
   Eraser,
   Eye,
+  EyeOff,
   GitBranch,
   Hash,
   History,
@@ -312,6 +313,20 @@ export function SandboxBar({
               }`}
             >
               <Hash className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onToggleOverlay('hideUnusedAirports')}
+              aria-pressed={overlays.hideUnusedAirports}
+              title="Hide unused airports (0 routes)"
+              aria-label="Hide unused airports"
+              className={`inline-flex h-8 w-8 items-center justify-center rounded transition-colors ${
+                overlays.hideUnusedAirports
+                  ? 'bg-[var(--ink)]/12 text-[var(--ink)]'
+                  : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-alt)]'
+              }`}
+            >
+              <EyeOff className="h-4 w-4" />
             </button>
 
             <div className="my-1 h-px w-6 bg-[var(--border)]" />
@@ -754,6 +769,13 @@ export function SandboxBar({
                     label: 'Show inactive items',
                     desc: 'Include inactive airports & routes',
                     icon: Eye,
+                    activeColor: 'text-[var(--ink)]',
+                  },
+                  {
+                    key: 'hideUnusedAirports' as const,
+                    label: 'Hide unused airports',
+                    desc: 'Only show airports with active routes',
+                    icon: EyeOff,
                     activeColor: 'text-[var(--ink)]',
                   },
                 ] as const
