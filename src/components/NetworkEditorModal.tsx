@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Download,
+  GitBranch,
+  Lock,
   LogOut,
   MapPin,
   Redo2,
@@ -12,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AdminWorkspace,
   Airport,
   CONTINENTS,
   DEFAULT_ROUTE_COLOR,
@@ -43,6 +46,10 @@ type RouteSortField =
 
 interface NetworkEditorModalProps {
   open: boolean;
+  workspace?: AdminWorkspace;
+  stagingRevision?: number | null;
+  stagingSaveNote?: string;
+  lockedByOtherEmail?: string | null;
   firebaseReady: boolean;
   adminEmail: string | null;
   draft: NetworkData;
@@ -61,6 +68,8 @@ interface NetworkEditorModalProps {
   onDiscardDraft: () => void;
   onReloadRemote: () => void;
   onDismissConflict: () => void;
+  onChangeStagingSaveNote?: (note: string) => void;
+  onTakeOverStagingLock?: () => void;
   onApplyLocalAndClose: () => void;
   onPublish: () => Promise<void>;
   onSignOut: () => Promise<void>;
@@ -70,6 +79,10 @@ interface NetworkEditorModalProps {
 
 export function NetworkEditorModal({
   open,
+  workspace = 'live',
+  stagingRevision = null,
+  stagingSaveNote = '',
+  lockedByOtherEmail = null,
   firebaseReady,
   adminEmail,
   draft,
@@ -88,12 +101,16 @@ export function NetworkEditorModal({
   onDiscardDraft,
   onReloadRemote,
   onDismissConflict,
+  onChangeStagingSaveNote,
+  onTakeOverStagingLock,
   onApplyLocalAndClose,
   onPublish,
   onSignOut,
   onClose,
   onNotify,
 }: NetworkEditorModalProps) {
+  const isStaging = workspace === 'staging';
+  const isLockedOut = isStaging && Boolean(lockedByOtherEmail);
   const [activeTab, setActiveTab] = useState<'airports' | 'routes'>('airports');
   const [formError, setFormError] = useState('');
 
@@ -622,21 +639,40 @@ export function NetworkEditorModal({
         className="flex h-[95vh] w-full max-w-[1960px] flex-col overflow-hidden rounded border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl"
       >
         {/* Header */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface-alt)] px-4 sm:px-5 py-3">
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 border-b px-4 sm:px-5 py-3 ${
+            isStaging
+              ? 'border-violet-500/30 bg-violet-500/[0.07] dark:bg-violet-500/[0.12]'
+              : 'border-[var(--border)] bg-[var(--surface-alt)]'
+          }`}
+        >
           <div className="flex items-center gap-2.5 min-w-0">
-            <span className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm bg-[#EE1C25] p-1">
-              <img
-                src="./assets/aistudio/deatlogo_5deb94bb.svg"
-                alt="DEAT logo"
-                className="h-full w-full object-contain brightness-0 invert"
-              />
+            <span
+              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm p-1 ${
+                isStaging ? 'bg-violet-600' : 'bg-[#EE1C25]'
+              }`}
+            >
+              {isStaging ? (
+                <GitBranch className="h-3.5 w-3.5 text-white" />
+              ) : (
+                <img
+                  src="./assets/aistudio/deatlogo_5deb94bb.svg"
+                  alt="DEAT logo"
+                  className="h-full w-full object-contain brightness-0 invert"
+                />
+              )}
             </span>
             <h2
               id="editor-modal-title"
               className="font-mono text-xs sm:text-sm font-bold uppercase tracking-wider text-[var(--ink)] whitespace-nowrap"
             >
-              Network Editor
+              {isStaging ? 'Network Editor · Staging' : 'Network Editor'}
             </h2>
+            {isStaging && stagingRevision && (
+              <span className="rounded bg-violet-600/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-violet-700 dark:text-violet-300 whitespace-nowrap">
+                rev #{stagingRevision}
+              </span>
+            )}
             {isDirty ? (
               <span className="font-mono text-[11px] font-semibold text-amber-700 dark:text-amber-400 whitespace-nowrap">
                 · Unsaved draft changes
@@ -702,13 +738,37 @@ export function NetworkEditorModal({
           </div>
         </div>
 
+        {/* Staging Soft-Lock Banner */}
+        {isLockedOut && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/60 bg-amber-500/10 px-4 sm:px-5 py-2.5 text-xs">
+            <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200 font-medium">
+              <Lock className="h-4 w-4 shrink-0" />
+              <span>
+                Staging is currently being edited by <strong>{lockedByOtherEmail}</strong>. Take
+                over the lock to save your changes.
+              </span>
+            </div>
+            {onTakeOverStagingLock && (
+              <button
+                type="button"
+                onClick={onTakeOverStagingLock}
+                className="rounded bg-amber-600 px-3 py-1 font-mono text-[11px] font-semibold text-white hover:bg-amber-700"
+              >
+                Take Over Lock
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Remote Conflict Protection Banner */}
         {remoteConflict && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-500/60 bg-[var(--sandbox-bg)] px-4 sm:px-5 py-2.5 text-xs">
             <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300 font-medium">
               <AlertTriangle className="h-4 w-4 shrink-0" />
               <span>
-                Remote Firestore network was updated while you have unpublished local edits.
+                {isStaging
+                  ? 'Shared Staging was updated by another admin while you have unsaved edits.'
+                  : 'Remote Firestore network was updated while you have unpublished local edits.'}
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -1663,7 +1723,17 @@ export function NetworkEditorModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {!firebaseReady && (
+            {isStaging && onChangeStagingSaveNote && (
+              <input
+                type="text"
+                value={stagingSaveNote}
+                onChange={(e) => onChangeStagingSaveNote(e.target.value)}
+                placeholder="Handoff note (optional)..."
+                aria-label="Staging handoff note"
+                className="h-9 w-48 sm:w-56 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-violet-600 focus:outline-none"
+              />
+            )}
+            {!firebaseReady && !isStaging && (
               <span className="hidden md:inline font-mono text-[11px] text-[var(--ink-muted)]">
                 Local preview · replace firebase-config.js for live sync
               </span>
@@ -1677,15 +1747,23 @@ export function NetworkEditorModal({
             </button>
             <button
               type="button"
-              disabled={publishing || !isDirty}
+              disabled={publishing || !isDirty || isLockedOut}
               onClick={onPublish}
-              className="h-9 rounded bg-[#EE1C25] px-4 font-mono text-xs font-semibold text-white hover:bg-[#cc121a] disabled:opacity-45 transition-colors whitespace-nowrap"
+              className={`h-9 rounded px-4 font-mono text-xs font-semibold text-white disabled:opacity-45 transition-colors whitespace-nowrap ${
+                isStaging
+                  ? 'bg-violet-600 hover:bg-violet-700'
+                  : 'bg-[#EE1C25] hover:bg-[#cc121a]'
+              }`}
             >
               {publishing
-                ? 'Publishing...'
-                : firebaseReady
-                  ? 'Publish to Firebase'
-                  : 'Apply Changes'}
+                ? isStaging
+                  ? 'Saving to Staging...'
+                  : 'Publishing...'
+                : isStaging
+                  ? 'Save to Staging'
+                  : firebaseReady
+                    ? 'Publish to Firebase'
+                    : 'Apply Changes'}
             </button>
           </div>
         </div>

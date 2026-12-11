@@ -1,14 +1,32 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
-import { Eye, HelpCircle, Minus, Moon, Plus, RotateCcw, Sun } from 'lucide-react';
+import {
+  Eye,
+  GitBranch,
+  HelpCircle,
+  History,
+  Lock,
+  Minus,
+  Moon,
+  Plus,
+  Rocket,
+  RotateCcw,
+  Sun,
+} from 'lucide-react';
 import {
   AdminOverlayState,
+  AdminWorkspace,
   Airport,
+  BackupDocument,
   DEFAULT_ROUTE_COLOR,
   FilterState,
   NetworkData,
+  NetworkSaveSlot,
   RouteSector,
   SandboxTool,
+  StagingDocument,
+  StagingInitMode,
+  StagingLock,
   SyncState,
   ToastMessage,
 } from './types/network';
@@ -28,13 +46,30 @@ import {
   sanitizeNetworkPayload,
 } from './utils/networkUtils';
 import {
+  acquireStagingLock,
+  deleteNetworkSlot,
+  deleteStagingState,
   fetchInitialNetworkState,
+  heartbeatStagingLock,
   initFirebaseClient,
+  initializeStagingState,
+  isStagingLockActive,
+  promoteStagingToLive,
   publishNetworkState,
+  releaseStagingLock,
+  renameNetworkSlot,
+  restoreLiveFromBackup,
+  saveNetworkSlot,
+  saveStagingState,
   signInAdmin,
   signOutAdmin,
+  StagingRevisionConflictError,
   subscribeAuth,
+  subscribeBackupState,
+  subscribeNetworkSlots,
   subscribeNetworkState,
+  subscribeStagingLock,
+  subscribeStagingState,
 } from './services/firebaseService';
 import {
   IndexedRouteItem,
@@ -48,6 +83,8 @@ import { DeatLoaderPopup } from './components/DeatLoaderPopup';
 import { SandboxBar } from './components/SandboxBar';
 import { SandboxItemPanel, SandboxSelection } from './components/SandboxItemPanel';
 import { PublishSandboxModal, PublishStrategy } from './components/PublishSandboxModal';
+import { StagingWorkspaceModal } from './components/StagingWorkspaceModal';
+import { PromoteStagingModal } from './components/PromoteStagingModal';
 import {
   ImportEditModeModal,
   ImportStrategy,
@@ -61,6 +98,9 @@ import { NetworkEditorModal } from './components/NetworkEditorModal';
 import { ToastContainer } from './components/ToastContainer';
 
 const PREVIEW_STORAGE_KEY = 'deat_preview_network_v1';
+const PREVIEW_STAGING_STORAGE_KEY = 'deat_preview_staging_v1';
+const PREVIEW_BACKUP_STORAGE_KEY = 'deat_preview_backup_v1';
+const PREVIEW_SLOTS_STORAGE_KEY = 'deat_preview_slots_v1';
 const DARK_MODE_STORAGE_KEY = 'deat_dark_mode';
 const DISCORD_WELCOME_SEEN_KEY = 'deat_welcome_guide_seen_v2';
 
@@ -193,6 +233,24 @@ export default function App() {
   const [publishSandboxOpen, setPublishSandboxOpen] = useState(false);
   const [pendingImport, setPendingImport] = useState<PendingImportPayload | null>(null);
 
+  // Shared Multi-Admin Staging Overhaul Workspace state
+  const tabSessionIdRef = useRef<string>(
+    `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+  const [adminWorkspace, setAdminWorkspace] = useState<AdminWorkspace>('live');
+  const [stagingDoc, setStagingDoc] = useState<StagingDocument | null>(null);
+  const [stagingLock, setStagingLock] = useState<StagingLock | null>(null);
+  const [backupDoc, setBackupDoc] = useState<BackupDocument | null>(null);
+  const [stagingBaseRevision, setStagingBaseRevision] = useState<number | null>(null);
+  const [stagingSaveNote, setStagingSaveNote] = useState('');
+  const [stagingSaving, setStagingSaving] = useState(false);
+  const [stagingConflict, setStagingConflict] = useState(false);
+  const [stagingManagerOpen, setStagingManagerOpen] = useState(false);
+  const [promoteStagingOpen, setPromoteStagingOpen] = useState(false);
+  const [saveSlots, setSaveSlots] = useState<NetworkSaveSlot[]>([]);
+  const [slotsPermissionError, setSlotsPermissionError] = useState(false);
+  const [lockClockNow, setLockClockNow] = useState(() => Date.now());
+
   // Theme state
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -258,20 +316,33 @@ export default function App() {
     }
   }, []);
 
+  // Strict admin-only gate (requires Firebase admin login when Firebase is configured)
+  const isAdminUnlocked = firebaseReady ? Boolean(currentUser) : true;
+  const isStagingWorkspace = isAdminUnlocked && adminWorkspace === 'staging';
+
+  // Active baseline dataset for the selected workspace (shared Staging when in Staging, else Live)
+  const workspaceBaselineData = useMemo(
+    () => (isStagingWorkspace && stagingDoc ? stagingDoc.data : networkData),
+    [isStagingWorkspace, stagingDoc, networkData],
+  );
+
   const isDirty = useMemo(
-    () => !areNetworksEqual(draft, networkData),
-    [draft, networkData],
+    () => !areNetworksEqual(draft, workspaceBaselineData),
+    [draft, workspaceBaselineData],
   );
 
   const hasModalChanges = useMemo(
-    () => !areNetworksEqual(draft, sandboxInitialized ? sandboxNetwork : networkData),
-    [draft, sandboxInitialized, sandboxNetwork, networkData],
+    () => !areNetworksEqual(draft, sandboxInitialized ? sandboxNetwork : workspaceBaselineData),
+    [draft, sandboxInitialized, sandboxNetwork, workspaceBaselineData],
   );
 
-  const editorStateRef = useRef({ editorOpen: false, isDirty: false });
-  useEffect(() => {
-    editorStateRef.current = { editorOpen: editorOpen || pinPickerActive, isDirty };
-  }, [editorOpen, pinPickerActive, isDirty]);
+  const editorStateRef = useRef({
+    editorOpen: false,
+    isDirty: false,
+    isStaging: false,
+    sandboxMode: false,
+    sandboxDirty: false,
+  });
 
   // Boot Firebase (preserving existing window.FIREBASE_CONFIG & networkState/default)
   useEffect(() => {
@@ -282,6 +353,44 @@ export default function App() {
       const sample = loadPreviewNetwork();
       setNetworkData(sample);
       setDraft(cloneNetworkData(sample));
+      try {
+        const rawStaging = localStorage.getItem(PREVIEW_STAGING_STORAGE_KEY);
+        if (rawStaging) {
+          const parsed = JSON.parse(rawStaging) as StagingDocument;
+          if (parsed && parsed.data) {
+            setStagingDoc({
+              ...parsed,
+              data: sanitizeNetworkPayload(parsed.data),
+            });
+          }
+        }
+        const rawBackup = localStorage.getItem(PREVIEW_BACKUP_STORAGE_KEY);
+        if (rawBackup) {
+          const parsed = JSON.parse(rawBackup) as BackupDocument;
+          if (parsed && parsed.data) {
+            setBackupDoc({
+              ...parsed,
+              data: sanitizeNetworkPayload(parsed.data),
+            });
+          }
+        }
+        const rawSlots = localStorage.getItem(PREVIEW_SLOTS_STORAGE_KEY);
+        if (rawSlots) {
+          const parsed = JSON.parse(rawSlots);
+          if (Array.isArray(parsed)) {
+            setSaveSlots(
+              parsed
+                .filter((item): item is NetworkSaveSlot => Boolean(item && item.id && item.data))
+                .map((item) => ({
+                  ...item,
+                  data: sanitizeNetworkPayload(item.data),
+                })),
+            );
+          }
+        }
+      } catch {
+        // ignore preview storage errors
+      }
       setSyncState('preview');
       setSyncText('Local Preview');
       return;
@@ -293,6 +402,15 @@ export default function App() {
     const unsubAuth = subscribeAuth((user) => {
       setCurrentUser(user);
       if (!user) {
+        setAdminWorkspace('live');
+        setStagingDoc(null);
+        setStagingLock(null);
+        setBackupDoc(null);
+        setSaveSlots([]);
+        setSlotsPermissionError(false);
+        setStagingManagerOpen(false);
+        setPromoteStagingOpen(false);
+        setStagingConflict(false);
         setSandboxMode(false);
         setSandboxPendingOrigin(null);
         setSandboxSelection(null);
@@ -328,14 +446,16 @@ export default function App() {
       (incoming) => {
         if (!active) return;
         setNetworkData(incoming);
-        if (editorStateRef.current.editorOpen && editorStateRef.current.isDirty) {
-          setLatestRemoteData(incoming);
-          setRemoteConflict(true);
-        } else {
-          setDraft(cloneNetworkData(incoming));
-          setUndoStack([]);
-          setRedoStack([]);
-          setRemoteConflict(false);
+        if (!editorStateRef.current.isStaging) {
+          if (editorStateRef.current.editorOpen && editorStateRef.current.isDirty) {
+            setLatestRemoteData(incoming);
+            setRemoteConflict(true);
+          } else {
+            setDraft(cloneNetworkData(incoming));
+            setUndoStack([]);
+            setRedoStack([]);
+            setRemoteConflict(false);
+          }
         }
         setSyncState('synced');
         setSyncText('Live');
@@ -354,28 +474,159 @@ export default function App() {
     };
   }, []);
 
-  // Strict admin-only gate (requires Firebase admin login when Firebase is configured)
-  const isAdminUnlocked = firebaseReady ? Boolean(currentUser) : true;
+  // Admin-only subscriptions to shared Staging, Soft Edit Lock, and Automatic Backup
+  useEffect(() => {
+    if (!firebaseReady || !currentUser) return;
 
-  // Active working dataset for map & search (sandboxNetwork when in Sandbox Mode, else live networkData)
-  const activeDataset = sandboxMode ? sandboxNetwork : networkData;
+    const unsubStaging = subscribeStagingState(
+      (incoming) => {
+        setStagingDoc(incoming);
+        if (editorStateRef.current.isStaging) {
+          if (!incoming) {
+            setStagingBaseRevision(null);
+            setStagingConflict(false);
+            return;
+          }
+          const hasLocalWork =
+            editorStateRef.current.sandboxDirty ||
+            (editorStateRef.current.editorOpen && editorStateRef.current.isDirty);
+          if (hasLocalWork) {
+            setLatestRemoteData(incoming.data);
+            setStagingConflict(true);
+            if (editorStateRef.current.editorOpen) {
+              setRemoteConflict(true);
+            }
+          } else {
+            setSandboxNetwork(cloneNetworkData(incoming.data));
+            setSandboxInitialized(true);
+            setDraft(cloneNetworkData(incoming.data));
+            setStagingBaseRevision(incoming.revision);
+            setStagingConflict(false);
+            setRemoteConflict(false);
+          }
+        }
+      },
+      (code) => {
+        console.warn('Staging subscription warning:', code);
+      },
+    );
 
-  // Live vs. Edit Mode Diff & Add-Only Preview
+    const unsubLock = subscribeStagingLock((lock) => {
+      setStagingLock(lock);
+    });
+
+    const unsubBackup = subscribeBackupState((backup) => {
+      setBackupDoc(backup);
+    });
+
+    const unsubSlots = subscribeNetworkSlots(
+      (items) => {
+        setSaveSlots(items);
+        setSlotsPermissionError(false);
+      },
+      (code) => {
+        if (code.includes('PERMISSION')) {
+          setSlotsPermissionError(true);
+        }
+      },
+    );
+
+    return () => {
+      unsubStaging();
+      unsubLock();
+      unsubBackup();
+      unsubSlots();
+    };
+  }, [firebaseReady, currentUser]);
+
+  // Soft edit lock expiration clock (updates every 15s while in Staging)
+  useEffect(() => {
+    if (!isStagingWorkspace) return;
+    setLockClockNow(Date.now());
+    const id = window.setInterval(() => setLockClockNow(Date.now()), 15_000);
+    return () => window.clearInterval(id);
+  }, [isStagingWorkspace]);
+
+  const isStagingLockCurrentlyActive = isStagingLockActive(stagingLock, lockClockNow);
+  const isStagingLockMine = Boolean(
+    stagingLock && stagingLock.sessionId === tabSessionIdRef.current,
+  );
+  const stagingLockedByOtherEmail =
+    isStagingWorkspace && isStagingLockCurrentlyActive && !isStagingLockMine
+      ? stagingLock!.holderEmail
+      : null;
+
+  // Acquire & heartbeat soft edit lock while actively editing Staging
+  const isActivelyEditingStaging =
+    firebaseReady &&
+    Boolean(currentUser) &&
+    isStagingWorkspace &&
+    Boolean(stagingDoc) &&
+    (sandboxMode || editorOpen || pinPickerActive);
+
+  useEffect(() => {
+    if (!isActivelyEditingStaging || !currentUser) return;
+    if (stagingLockedByOtherEmail) return;
+
+    const sessionId = tabSessionIdRef.current;
+    acquireStagingLock(currentUser, sessionId).catch(() => {
+      // Ignore transient lock acquisition failures
+    });
+
+    const hbId = window.setInterval(() => {
+      heartbeatStagingLock(currentUser, sessionId);
+    }, 45_000);
+
+    const handleUnload = () => {
+      releaseStagingLock(sessionId);
+    };
+    window.addEventListener('pagehide', handleUnload);
+
+    return () => {
+      window.clearInterval(hbId);
+      window.removeEventListener('pagehide', handleUnload);
+      releaseStagingLock(sessionId);
+    };
+  }, [isActivelyEditingStaging, currentUser, stagingLockedByOtherEmail]);
+
+  // Active working dataset for map & search (sandboxNetwork when in Edit Mode, else workspace baseline)
+  const activeDataset = sandboxMode ? sandboxNetwork : workspaceBaselineData;
+
+  // Workspace Baseline vs. Edit Mode Diff & Add-Only Preview
   const sandboxDiff = useMemo(
     () =>
       sandboxInitialized
-        ? computeNetworkDiff(networkData, sandboxNetwork)
+        ? computeNetworkDiff(workspaceBaselineData, sandboxNetwork)
+        : computeNetworkDiff(workspaceBaselineData, workspaceBaselineData),
+    [sandboxInitialized, workspaceBaselineData, sandboxNetwork],
+  );
+
+  // Live vs. Staging Overhaul Diff (used for Promote Staging -> Live modal)
+  const stagingVsLiveDiff = useMemo(
+    () =>
+      stagingDoc
+        ? computeNetworkDiff(networkData, stagingDoc.data)
         : computeNetworkDiff(networkData, networkData),
-    [sandboxInitialized, networkData, sandboxNetwork],
+    [networkData, stagingDoc],
   );
 
   const addOnlyPreview = useMemo(
     () =>
       sandboxInitialized
-        ? mergeNewItemsIntoLive(networkData, sandboxNetwork)
-        : { merged: networkData, addedAirports: [], addedRoutes: [] },
-    [sandboxInitialized, networkData, sandboxNetwork],
+        ? mergeNewItemsIntoLive(workspaceBaselineData, sandboxNetwork)
+        : { merged: workspaceBaselineData, addedAirports: [], addedRoutes: [] },
+    [sandboxInitialized, workspaceBaselineData, sandboxNetwork],
   );
+
+  useEffect(() => {
+    editorStateRef.current = {
+      editorOpen: editorOpen || pinPickerActive,
+      isDirty,
+      isStaging: isStagingWorkspace,
+      sandboxMode,
+      sandboxDirty: sandboxMode && sandboxDiff.totalChanges > 0,
+    };
+  }, [editorOpen, pinPickerActive, isDirty, isStagingWorkspace, sandboxMode, sandboxDiff.totalChanges]);
 
   // Sandbox mutation helper with undo/redo stack
   const updateSandboxNetwork = useCallback(
@@ -431,6 +682,8 @@ export default function App() {
           editorOpen ||
           authOpen ||
           publishSandboxOpen ||
+          stagingManagerOpen ||
+          promoteStagingOpen ||
           pendingImport ||
           changelogOpen ||
           loaderModalOpen
@@ -464,6 +717,8 @@ export default function App() {
         !editorOpen &&
         !authOpen &&
         !publishSandboxOpen &&
+        !stagingManagerOpen &&
+        !promoteStagingOpen &&
         !pendingImport &&
         !changelogOpen &&
         !loaderModalOpen &&
@@ -503,6 +758,8 @@ export default function App() {
     editorOpen,
     authOpen,
     publishSandboxOpen,
+    stagingManagerOpen,
+    promoteStagingOpen,
     pendingImport,
     changelogOpen,
     loaderModalOpen,
@@ -833,9 +1090,9 @@ export default function App() {
   const selectedAirport = useMemo(
     () =>
       selectedAirportIcao
-        ? networkData.airports.find((a) => a.icao === selectedAirportIcao) || null
+        ? workspaceBaselineData.airports.find((a) => a.icao === selectedAirportIcao) || null
         : null,
-    [networkData.airports, selectedAirportIcao],
+    [workspaceBaselineData.airports, selectedAirportIcao],
   );
 
   const pendingOriginAirport = useMemo(
@@ -885,14 +1142,73 @@ export default function App() {
     });
   }, []);
 
+  const handleChangeWorkspace = useCallback(
+    (nextWorkspace: AdminWorkspace) => {
+      if (!isAdminUnlocked) return;
+      if (nextWorkspace === adminWorkspace) {
+        if (nextWorkspace === 'staging' && !stagingDoc) {
+          setStagingManagerOpen(true);
+        }
+        return;
+      }
+
+      clearInspector();
+      setSandboxPendingOrigin(null);
+      setSandboxSelection(null);
+      setPublishSandboxOpen(false);
+      setStagingConflict(false);
+      setRemoteConflict(false);
+      setSandboxMode(false);
+      setSandboxUndoStack([]);
+      setSandboxRedoStack([]);
+      setUndoStack([]);
+      setRedoStack([]);
+
+      if (nextWorkspace === 'staging') {
+        setAdminWorkspace('staging');
+        if (stagingDoc) {
+          setSandboxNetwork(cloneNetworkData(stagingDoc.data));
+          setSandboxInitialized(true);
+          setDraft(cloneNetworkData(stagingDoc.data));
+          setStagingBaseRevision(stagingDoc.revision);
+          pushToast('info', `Switched to shared Staging Overhaul (rev #${stagingDoc.revision}).`);
+        } else {
+          setSandboxNetwork(cloneNetworkData(networkData));
+          setSandboxInitialized(false);
+          setDraft(cloneNetworkData(networkData));
+          setStagingBaseRevision(null);
+          setStagingManagerOpen(true);
+        }
+      } else {
+        if (firebaseReady) {
+          releaseStagingLock(tabSessionIdRef.current);
+        }
+        setAdminWorkspace('live');
+        setSandboxNetwork(cloneNetworkData(networkData));
+        setSandboxInitialized(false);
+        setDraft(cloneNetworkData(networkData));
+        setStagingBaseRevision(null);
+        pushToast('info', 'Switched back to Live Network.');
+      }
+    },
+    [isAdminUnlocked, adminWorkspace, stagingDoc, networkData, firebaseReady, clearInspector, pushToast],
+  );
+
   const handleToggleSandbox = () => {
     if (!isAdminUnlocked) return;
     if (!sandboxMode) {
+      if (isStagingWorkspace && !stagingDoc) {
+        setStagingManagerOpen(true);
+        return;
+      }
       if (!sandboxInitialized) {
-        setSandboxNetwork(cloneNetworkData(networkData));
+        setSandboxNetwork(cloneNetworkData(workspaceBaselineData));
         setSandboxInitialized(true);
         setSandboxUndoStack([]);
         setSandboxRedoStack([]);
+      }
+      if (isStagingWorkspace && stagingDoc) {
+        setStagingBaseRevision(stagingDoc.revision);
       }
       setAdminOverlays((prev) => ({
         ...prev,
@@ -1121,10 +1437,16 @@ export default function App() {
   };
 
   const handleResetSandboxToLive = () => {
-    updateSandboxNetwork(() => cloneNetworkData(networkData));
+    updateSandboxNetwork(() => cloneNetworkData(workspaceBaselineData));
     setSandboxSelection(null);
     setSandboxPendingOrigin(null);
-    pushToast('info', 'Reset Edit Mode workspace to live database.');
+    setStagingConflict(false);
+    if (isStagingWorkspace && stagingDoc) {
+      setStagingBaseRevision(stagingDoc.revision);
+      pushToast('info', `Reverted unsaved edits to shared Staging (rev #${stagingDoc.revision}).`);
+    } else {
+      pushToast('info', 'Reset Edit Mode workspace to live database.');
+    }
   };
 
   const handleClearSandboxRoutes = () => {
@@ -1305,6 +1627,566 @@ export default function App() {
     }
   };
 
+  const handleInitializeStaging = async (mode: StagingInitMode, note: string) => {
+    setStagingSaving(true);
+    try {
+      const seedData: NetworkData =
+        mode === 'clone-live'
+          ? cloneNetworkData(networkData)
+          : mode === 'airports-only'
+            ? { airports: cloneNetworkData(networkData).airports, routes: [] }
+            : { airports: [], routes: [] };
+
+      const defaultNote =
+        mode === 'clone-live'
+          ? 'Cloned Live network into Staging'
+          : mode === 'airports-only'
+            ? 'Copied Live airports (cleared routes for overhaul)'
+            : 'Started blank Staging workspace';
+
+      let created: StagingDocument;
+      if (firebaseReady) {
+        created = await initializeStagingState(seedData, currentUser, note.trim() || defaultNote);
+      } else {
+        const nowIso = new Date().toISOString();
+        const email = currentUser?.email || 'Local Admin';
+        const cleanNote = note.trim() || defaultNote;
+        created = {
+          data: seedData,
+          revision: 1,
+          updatedAt: nowIso,
+          updatedBy: 'local',
+          updatedByEmail: email,
+          note: cleanNote,
+          history: [
+            {
+              revision: 1,
+              savedAt: nowIso,
+              savedByEmail: email,
+              note: cleanNote,
+              airportCount: seedData.airports.length,
+              routeCount: seedData.routes.length,
+            },
+          ],
+        };
+        try {
+          localStorage.setItem(PREVIEW_STAGING_STORAGE_KEY, JSON.stringify(created));
+        } catch {
+          // ignore
+        }
+      }
+
+      setStagingDoc(created);
+      setAdminWorkspace('staging');
+      setSandboxNetwork(cloneNetworkData(created.data));
+      setSandboxInitialized(true);
+      setDraft(cloneNetworkData(created.data));
+      setStagingBaseRevision(created.revision);
+      setSandboxUndoStack([]);
+      setSandboxRedoStack([]);
+      setUndoStack([]);
+      setRedoStack([]);
+      setStagingConflict(false);
+      setRemoteConflict(false);
+      setStagingManagerOpen(false);
+      pushToast(
+        'success',
+        `Staging workspace ready (${created.data.airports.length} airports, ${created.data.routes.length} routes). Live map is untouched.`,
+      );
+    } catch (err: unknown) {
+      pushToast(
+        'error',
+        err instanceof Error ? err.message : 'Failed to initialize Staging workspace.',
+      );
+    } finally {
+      setStagingSaving(false);
+    }
+  };
+
+  const handleSaveToStaging = async (
+    targetData: NetworkData,
+    options?: { forceOverwrite?: boolean; closeEditor?: boolean },
+  ) => {
+    setStagingSaving(true);
+    setPublishing(true);
+    try {
+      const cleaned = sanitizeNetworkPayload(targetData);
+      let saved: StagingDocument;
+
+      if (firebaseReady) {
+        saved = await saveStagingState(cleaned, currentUser, {
+          expectedRevision: stagingBaseRevision ?? stagingDoc?.revision ?? null,
+          note: stagingSaveNote,
+          forceOverwrite: options?.forceOverwrite,
+        });
+      } else {
+        const nowIso = new Date().toISOString();
+        const email = currentUser?.email || 'Local Admin';
+        const nextRev = (stagingDoc?.revision ?? 0) + 1;
+        const cleanNote = stagingSaveNote.trim() || 'Saved staging changes';
+        const entry = {
+          revision: nextRev,
+          savedAt: nowIso,
+          savedByEmail: email,
+          note: cleanNote,
+          airportCount: cleaned.airports.length,
+          routeCount: cleaned.routes.length,
+        };
+        saved = {
+          data: cleaned,
+          revision: nextRev,
+          updatedAt: nowIso,
+          updatedBy: 'local',
+          updatedByEmail: email,
+          note: cleanNote,
+          history: [entry, ...(stagingDoc?.history ?? [])].slice(0, 15),
+        };
+        try {
+          localStorage.setItem(PREVIEW_STAGING_STORAGE_KEY, JSON.stringify(saved));
+        } catch {
+          // ignore
+        }
+      }
+
+      setStagingDoc(saved);
+      setStagingBaseRevision(saved.revision);
+      setSandboxNetwork(cloneNetworkData(saved.data));
+      setSandboxInitialized(true);
+      setDraft(cloneNetworkData(saved.data));
+      setSandboxUndoStack([]);
+      setSandboxRedoStack([]);
+      setUndoStack([]);
+      setRedoStack([]);
+      setStagingSaveNote('');
+      setStagingConflict(false);
+      setRemoteConflict(false);
+      if (options?.closeEditor) {
+        setEditorOpen(false);
+      }
+      pushToast('success', `Saved to shared Staging (rev #${saved.revision}). Live map untouched.`);
+    } catch (err: unknown) {
+      if (err instanceof StagingRevisionConflictError) {
+        setStagingConflict(true);
+        if (editorOpen) setRemoteConflict(true);
+        pushToast('warning', err.message);
+      } else {
+        pushToast(
+          'error',
+          err instanceof Error ? err.message : 'Failed to save changes to Staging.',
+        );
+      }
+    } finally {
+      setStagingSaving(false);
+      setPublishing(false);
+    }
+  };
+
+  const handleReloadLatestStaging = useCallback(() => {
+    if (!stagingDoc) return;
+    setSandboxNetwork(cloneNetworkData(stagingDoc.data));
+    setDraft(cloneNetworkData(stagingDoc.data));
+    setStagingBaseRevision(stagingDoc.revision);
+    setSandboxUndoStack([]);
+    setSandboxRedoStack([]);
+    setUndoStack([]);
+    setRedoStack([]);
+    setStagingConflict(false);
+    setRemoteConflict(false);
+    pushToast('info', `Reloaded latest shared Staging (rev #${stagingDoc.revision}).`);
+  }, [stagingDoc, pushToast]);
+
+  const handleTakeOverStagingLock = useCallback(async () => {
+    if (!firebaseReady || !currentUser) return;
+    try {
+      const acquired = await acquireStagingLock(currentUser, tabSessionIdRef.current);
+      if (acquired) {
+        setStagingLock(acquired);
+        pushToast('info', 'Edit lock transferred to your session.');
+      }
+    } catch (err: unknown) {
+      pushToast(
+        'error',
+        err instanceof Error ? err.message : 'Unable to acquire Staging edit lock.',
+      );
+    }
+  }, [firebaseReady, currentUser, pushToast]);
+
+  const handleDeleteStaging = async () => {
+    setStagingSaving(true);
+    try {
+      if (firebaseReady) {
+        await deleteStagingState(currentUser);
+        await releaseStagingLock(tabSessionIdRef.current);
+      } else {
+        try {
+          localStorage.removeItem(PREVIEW_STAGING_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+      }
+      setStagingDoc(null);
+      setAdminWorkspace('live');
+      setSandboxMode(false);
+      setSandboxInitialized(false);
+      setSandboxNetwork(cloneNetworkData(networkData));
+      setDraft(cloneNetworkData(networkData));
+      setStagingBaseRevision(null);
+      setStagingConflict(false);
+      setStagingManagerOpen(false);
+      pushToast('info', 'Deleted Staging workspace. Returned to Live Network.');
+    } catch (err: unknown) {
+      pushToast('error', err instanceof Error ? err.message : 'Failed to delete Staging.');
+    } finally {
+      setStagingSaving(false);
+    }
+  };
+
+  const handlePromoteStagingToLive = async () => {
+    if (!stagingDoc) return;
+    setPublishing(true);
+    try {
+      const targetPayload = cloneNetworkData(stagingDoc.data);
+      if (firebaseReady) {
+        setSyncState('saving');
+        setSyncText('Promoting');
+        await promoteStagingToLive(targetPayload, networkData, currentUser);
+        await releaseStagingLock(tabSessionIdRef.current);
+        setSyncState('synced');
+        setSyncText('Live');
+      } else {
+        const nowIso = new Date().toISOString();
+        const backup: BackupDocument = {
+          data: cloneNetworkData(networkData),
+          updatedAt: nowIso,
+          updatedBy: 'local',
+          updatedByEmail: 'Local Admin',
+          reason: 'Automatic backup before Staging Overhaul cutover',
+        };
+        setBackupDoc(backup);
+        try {
+          localStorage.setItem(PREVIEW_BACKUP_STORAGE_KEY, JSON.stringify(backup));
+          localStorage.setItem(PREVIEW_STORAGE_KEY, JSON.stringify(targetPayload));
+        } catch {
+          // ignore
+        }
+      }
+
+      setNetworkData(targetPayload);
+      setAdminWorkspace('live');
+      setSandboxMode(false);
+      setSandboxNetwork(cloneNetworkData(targetPayload));
+      setDraft(cloneNetworkData(targetPayload));
+      setSandboxUndoStack([]);
+      setSandboxRedoStack([]);
+      setUndoStack([]);
+      setRedoStack([]);
+      setPromoteStagingOpen(false);
+      setStagingManagerOpen(false);
+      pushToast(
+        'success',
+        'Staging Overhaul promoted to Live! Previous Live network was automatically backed up.',
+      );
+    } catch (err: unknown) {
+      if (firebaseReady) {
+        setSyncState('error');
+        setSyncText('Publish Err');
+      }
+      pushToast(
+        'error',
+        err instanceof Error ? err.message : 'Failed to promote Staging to Live.',
+      );
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  const handleRestoreLiveFromBackup = async () => {
+    if (!backupDoc) return;
+    setStagingSaving(true);
+    try {
+      const restored = cloneNetworkData(backupDoc.data);
+      if (firebaseReady) {
+        setSyncState('saving');
+        setSyncText('Restoring');
+        await restoreLiveFromBackup(restored, currentUser);
+        setSyncState('synced');
+        setSyncText('Live');
+      } else {
+        try {
+          localStorage.setItem(PREVIEW_STORAGE_KEY, JSON.stringify(restored));
+        } catch {
+          // ignore
+        }
+      }
+      setNetworkData(restored);
+      if (!isStagingWorkspace) {
+        setSandboxNetwork(cloneNetworkData(restored));
+        setDraft(cloneNetworkData(restored));
+      }
+      setStagingManagerOpen(false);
+      pushToast(
+        'success',
+        `Restored Live network from backup (${restored.airports.length} airports, ${restored.routes.length} routes).`,
+      );
+    } catch (err: unknown) {
+      if (firebaseReady) {
+        setSyncState('error');
+        setSyncText('Restore Err');
+      }
+      pushToast('error', err instanceof Error ? err.message : 'Failed to restore Live backup.');
+    } finally {
+      setStagingSaving(false);
+    }
+  };
+
+  const persistPreviewSlots = (nextSlots: NetworkSaveSlot[]) => {
+    try {
+      localStorage.setItem(PREVIEW_SLOTS_STORAGE_KEY, JSON.stringify(nextSlots));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleSaveSlot = async (params: {
+    name: string;
+    note: string;
+    source: 'staging' | 'live';
+  }) => {
+    const cleanName = params.name.trim();
+    if (!cleanName) return;
+
+    const effectiveSource = params.source === 'staging' && stagingDoc ? 'staging' : 'live';
+    const sourceData =
+      effectiveSource === 'staging' && stagingDoc
+        ? cloneNetworkData(stagingDoc.data)
+        : cloneNetworkData(networkData);
+
+    setStagingSaving(true);
+    try {
+      if (firebaseReady) {
+        await saveNetworkSlot(
+          {
+            name: cleanName,
+            note: params.note.trim(),
+            source: effectiveSource,
+            data: sourceData,
+          },
+          currentUser,
+        );
+        setSlotsPermissionError(false);
+      } else {
+        const nowIso = new Date().toISOString();
+        const created: NetworkSaveSlot = {
+          id: `slot-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+          name: cleanName,
+          note: params.note.trim(),
+          source: effectiveSource,
+          data: sourceData,
+          updatedAt: nowIso,
+          updatedBy: 'local',
+          updatedByEmail: currentUser?.email || 'Local Admin',
+        };
+        setSaveSlots((prev) => {
+          const next = [created, ...prev];
+          persistPreviewSlots(next);
+          return next;
+        });
+      }
+      pushToast(
+        'success',
+        `Saved slot "${cleanName}" (${sourceData.airports.length} airports, ${sourceData.routes.length} routes).`,
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to save network slot.';
+      if (msg.toLowerCase().includes('permission')) {
+        setSlotsPermissionError(true);
+      }
+      pushToast('error', msg);
+    } finally {
+      setStagingSaving(false);
+    }
+  };
+
+  const handleOverwriteSlot = async (slot: NetworkSaveSlot) => {
+    if (!stagingDoc) return;
+    setStagingSaving(true);
+    try {
+      const updatedData = cloneNetworkData(stagingDoc.data);
+      if (firebaseReady) {
+        await saveNetworkSlot(
+          {
+            id: slot.id,
+            name: slot.name,
+            note: slot.note,
+            source: 'staging',
+            data: updatedData,
+          },
+          currentUser,
+        );
+        setSlotsPermissionError(false);
+      } else {
+        const nowIso = new Date().toISOString();
+        const email = currentUser?.email || 'Local Admin';
+        setSaveSlots((prev) => {
+          const next = prev
+            .map((item) =>
+              item.id === slot.id
+                ? {
+                    ...item,
+                    source: 'staging' as const,
+                    data: updatedData,
+                    updatedAt: nowIso,
+                    updatedBy: 'local',
+                    updatedByEmail: email,
+                  }
+                : item,
+            )
+            .sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+          persistPreviewSlots(next);
+          return next;
+        });
+      }
+      pushToast(
+        'success',
+        `Updated slot "${slot.name}" with current Staging (${updatedData.airports.length} airports, ${updatedData.routes.length} routes).`,
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to update save slot.';
+      if (msg.toLowerCase().includes('permission')) {
+        setSlotsPermissionError(true);
+      }
+      pushToast('error', msg);
+    } finally {
+      setStagingSaving(false);
+    }
+  };
+
+  const handleRenameSlot = async (slot: NetworkSaveSlot, nextName: string) => {
+    const clean = nextName.trim();
+    if (!clean) return;
+    setStagingSaving(true);
+    try {
+      if (firebaseReady) {
+        await renameNetworkSlot(slot, clean, currentUser);
+        setSlotsPermissionError(false);
+      } else {
+        const nowIso = new Date().toISOString();
+        setSaveSlots((prev) => {
+          const next = prev.map((item) =>
+            item.id === slot.id ? { ...item, name: clean, updatedAt: nowIso } : item,
+          );
+          persistPreviewSlots(next);
+          return next;
+        });
+      }
+      pushToast('success', `Renamed save slot to "${clean}".`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to rename save slot.';
+      if (msg.toLowerCase().includes('permission')) {
+        setSlotsPermissionError(true);
+      }
+      pushToast('error', msg);
+    } finally {
+      setStagingSaving(false);
+    }
+  };
+
+  const handleDeleteSlot = async (slot: NetworkSaveSlot) => {
+    setStagingSaving(true);
+    try {
+      if (firebaseReady) {
+        await deleteNetworkSlot(slot.id, currentUser);
+      } else {
+        setSaveSlots((prev) => {
+          const next = prev.filter((item) => item.id !== slot.id);
+          persistPreviewSlots(next);
+          return next;
+        });
+      }
+      pushToast('info', `Deleted save slot "${slot.name}".`);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete save slot.';
+      if (msg.toLowerCase().includes('permission')) {
+        setSlotsPermissionError(true);
+      }
+      pushToast('error', msg);
+    } finally {
+      setStagingSaving(false);
+    }
+  };
+
+  const handleLoadSlotIntoStaging = async (slot: NetworkSaveSlot) => {
+    setStagingSaving(true);
+    try {
+      const cleaned = sanitizeNetworkPayload(slot.data);
+      const loadNote = `Loaded save slot "${slot.name}"`;
+      let nextDoc: StagingDocument;
+
+      if (firebaseReady) {
+        if (stagingDoc) {
+          nextDoc = await saveStagingState(cleaned, currentUser, {
+            expectedRevision: null,
+            forceOverwrite: true,
+            note: loadNote,
+          });
+        } else {
+          nextDoc = await initializeStagingState(cleaned, currentUser, loadNote);
+        }
+      } else {
+        const nowIso = new Date().toISOString();
+        const email = currentUser?.email || 'Local Admin';
+        const nextRev = (stagingDoc?.revision ?? 0) + 1;
+        const entry = {
+          revision: nextRev,
+          savedAt: nowIso,
+          savedByEmail: email,
+          note: loadNote,
+          airportCount: cleaned.airports.length,
+          routeCount: cleaned.routes.length,
+        };
+        nextDoc = {
+          data: cleaned,
+          revision: nextRev,
+          updatedAt: nowIso,
+          updatedBy: 'local',
+          updatedByEmail: email,
+          note: loadNote,
+          history: [entry, ...(stagingDoc?.history ?? [])].slice(0, 15),
+        };
+        try {
+          localStorage.setItem(PREVIEW_STAGING_STORAGE_KEY, JSON.stringify(nextDoc));
+        } catch {
+          // ignore
+        }
+      }
+
+      setStagingDoc(nextDoc);
+      setAdminWorkspace('staging');
+      setSandboxNetwork(cloneNetworkData(nextDoc.data));
+      setSandboxInitialized(true);
+      setDraft(cloneNetworkData(nextDoc.data));
+      setStagingBaseRevision(nextDoc.revision);
+      setSandboxUndoStack([]);
+      setSandboxRedoStack([]);
+      setUndoStack([]);
+      setRedoStack([]);
+      setStagingConflict(false);
+      setRemoteConflict(false);
+      setStagingManagerOpen(false);
+      pushToast(
+        'success',
+        `Loaded "${slot.name}" into Staging (rev #${nextDoc.revision}). Live map is untouched.`,
+      );
+    } catch (err: unknown) {
+      pushToast(
+        'error',
+        err instanceof Error ? err.message : 'Failed to load save slot into Staging.',
+      );
+    } finally {
+      setStagingSaving(false);
+    }
+  };
+
   const handleOpenSandboxInEditor = () => {
     setDraft(cloneNetworkData(sandboxNetwork));
     setUndoStack([]);
@@ -1319,7 +2201,11 @@ export default function App() {
       setAuthOpen(true);
       return;
     }
-    const source = sandboxInitialized ? sandboxNetwork : networkData;
+    if (isStagingWorkspace && !stagingDoc) {
+      setStagingManagerOpen(true);
+      return;
+    }
+    const source = sandboxInitialized ? sandboxNetwork : workspaceBaselineData;
     setDraft(cloneNetworkData(source));
     setUndoStack([]);
     setRedoStack([]);
@@ -1339,11 +2225,22 @@ export default function App() {
     setDraft(cloneNetworkData(networkData));
     setUndoStack([]);
     setRedoStack([]);
-    pushToast('success', 'Signed in to DEAT Admin. Edit Mode is now unlocked.');
+    pushToast('success', 'Signed in to DEAT Admin. Edit Mode & Staging are now unlocked.');
   };
 
   const handleAdminSignOut = async () => {
+    if (firebaseReady) {
+      await releaseStagingLock(tabSessionIdRef.current);
+    }
     await signOutAdmin();
+    setAdminWorkspace('live');
+    setStagingDoc(null);
+    setStagingLock(null);
+    setBackupDoc(null);
+    setSaveSlots([]);
+    setSlotsPermissionError(false);
+    setStagingManagerOpen(false);
+    setPromoteStagingOpen(false);
     setEditorOpen(false);
     setSandboxMode(false);
     setSandboxSelection(null);
@@ -1394,32 +2291,49 @@ export default function App() {
   }, []);
 
   const handleDiscardDraft = useCallback(() => {
-    setDraft(cloneNetworkData(networkData));
+    setDraft(cloneNetworkData(workspaceBaselineData));
     setUndoStack([]);
     setRedoStack([]);
     setRemoteConflict(false);
-    pushToast('info', 'Reverted draft to published network.');
-  }, [networkData, pushToast]);
+    pushToast(
+      'info',
+      isStagingWorkspace ? 'Reverted draft to shared Staging.' : 'Reverted draft to published network.',
+    );
+  }, [workspaceBaselineData, isStagingWorkspace, pushToast]);
 
   const handleReloadRemote = useCallback(() => {
+    if (isStagingWorkspace && stagingDoc) {
+      handleReloadLatestStaging();
+      return;
+    }
     const src = latestRemoteData || networkData;
     setDraft(cloneNetworkData(src));
     setUndoStack([]);
     setRedoStack([]);
     setRemoteConflict(false);
     pushToast('info', 'Loaded latest remote network from Firebase.');
-  }, [latestRemoteData, networkData, pushToast]);
+  }, [isStagingWorkspace, stagingDoc, handleReloadLatestStaging, latestRemoteData, networkData, pushToast]);
 
   const handleCloseEditor = useCallback(() => {
     if (hasModalChanges) {
       const cleaned = cloneNetworkData(draft);
       updateSandboxNetwork(() => cleaned);
-      pushToast('info', 'Kept Network Editor changes on the Edit Mode map.');
+      pushToast(
+        'info',
+        isStagingWorkspace
+          ? 'Kept Network Editor changes on the Staging Edit map (not saved yet).'
+          : 'Kept Network Editor changes on the Edit Mode map.',
+      );
     }
     setEditorOpen(false);
-  }, [hasModalChanges, draft, updateSandboxNetwork, pushToast]);
+  }, [hasModalChanges, draft, updateSandboxNetwork, isStagingWorkspace, pushToast]);
 
   const handlePublishEditor = async () => {
+    if (isStagingWorkspace) {
+      await handleSaveToStaging(draft, { closeEditor: true });
+      return;
+    }
+
     setPublishing(true);
     try {
       if (firebaseReady) {
@@ -1466,8 +2380,22 @@ export default function App() {
     }
   };
 
-  const effectiveSyncState: SyncState = sandboxMode ? 'local' : syncState;
-  const effectiveSyncText = sandboxMode ? 'Edit Mode (Local)' : syncText;
+  const effectiveSyncState: SyncState = isStagingWorkspace
+    ? stagingSaving
+      ? 'saving'
+      : 'synced'
+    : sandboxMode
+      ? 'local'
+      : syncState;
+  const effectiveSyncText = isStagingWorkspace
+    ? stagingSaving
+      ? 'Saving Staging'
+      : sandboxMode
+        ? 'Staging Edit'
+        : 'Staging Preview'
+    : sandboxMode
+      ? 'Edit Mode (Local)'
+      : syncText;
 
   const activeSelectedAirportIcao = sandboxMode
     ? sandboxSelection?.kind === 'airport'
@@ -1564,6 +2492,9 @@ export default function App() {
         routeCount={activeDataset.routes.filter((r) => r.active !== false).length}
         sandboxMode={sandboxMode}
         sandboxRouteCount={sandboxNetwork.routes.length}
+        workspace={adminWorkspace}
+        stagingExists={Boolean(stagingDoc)}
+        stagingRevision={stagingDoc?.revision ?? null}
         isAdminUnlocked={isAdminUnlocked}
         firebaseReady={firebaseReady}
         adminEmail={currentUser?.email || null}
@@ -1580,17 +2511,85 @@ export default function App() {
           })
         }
         onJumpToAirport={handleJumpToAirport}
+        onChangeWorkspace={handleChangeWorkspace}
         onToggleSandbox={handleToggleSandbox}
         onOpenNetworkEditor={handleOpenNetworkEditor}
         onOpenAdminLogin={handleOpenAdminLogin}
         onSignOutAdmin={handleAdminSignOut}
       />
 
+      {/* Shared Staging Overhaul Status Bar (Pilot Preview Mode) */}
+      {isStagingWorkspace && !sandboxMode && !pinPickerActive && (
+        <div className="pointer-events-none fixed top-[66px] inset-x-3 z-20 flex justify-center">
+          <div className="apple-glass pointer-events-auto flex flex-wrap items-center justify-center gap-2 rounded-2xl !border-violet-600/55 px-3 py-1.5 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-bold text-violet-700 dark:text-violet-300">
+              <GitBranch className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {stagingDoc ? `Staging Overhaul · rev #${stagingDoc.revision}` : 'No Staging Draft'}
+              </span>
+            </span>
+
+            {stagingDoc && (
+              <>
+                <span className="hidden md:inline text-[var(--ink-muted)]" aria-hidden="true">
+                  ·
+                </span>
+                <span className="hidden md:inline font-mono text-[10.5px] text-[var(--ink-secondary)] max-w-[260px] truncate">
+                  {stagingDoc.updatedByEmail}
+                  {stagingDoc.note ? ` · "${stagingDoc.note}"` : ''}
+                </span>
+              </>
+            )}
+
+            {stagingLockedByOtherEmail && (
+              <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/15 px-2 py-0.5 font-mono text-[10.5px] font-semibold text-amber-800 dark:text-amber-300">
+                <Lock className="h-3 w-3 shrink-0" />
+                <span>Editing: {stagingLockedByOtherEmail}</span>
+                <button
+                  type="button"
+                  onClick={handleTakeOverStagingLock}
+                  className="underline hover:opacity-80 ml-0.5"
+                >
+                  Take over
+                </button>
+              </span>
+            )}
+
+            <div className="flex items-center gap-1.5 pl-1">
+              <button
+                type="button"
+                onClick={() => setStagingManagerOpen(true)}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-black/[0.08] dark:border-white/[0.1] bg-black/[0.035] dark:bg-white/[0.06] px-2.5 font-mono text-[10.5px] font-semibold text-[var(--ink)] hover:bg-black/[0.07] dark:hover:bg-white/[0.11] transition-colors whitespace-nowrap"
+              >
+                <History className="h-3 w-3 text-violet-600 dark:text-violet-400" />
+                <span>{stagingDoc ? 'Slots & Activity' : 'Start / Save Slots'}</span>
+              </button>
+              {stagingDoc && (
+                <button
+                  type="button"
+                  onClick={() => setPromoteStagingOpen(true)}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-[#EE1C25] px-2.5 font-mono text-[10.5px] font-semibold text-white hover:bg-[#d8161f] transition-colors whitespace-nowrap"
+                >
+                  <Rocket className="h-3 w-3" />
+                  <span>Promote to Live</span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Left Vertical Edit Mode Menu (Admin-only) */}
       {isAdminUnlocked && (
         <SandboxBar
           active={sandboxMode}
           collapsed={editMenuCollapsed}
+          workspace={adminWorkspace}
+          stagingRevision={stagingDoc?.revision ?? null}
+          stagingSaving={stagingSaving}
+          stagingSaveNote={stagingSaveNote}
+          stagingConflict={stagingConflict}
+          lockedByOtherEmail={stagingLockedByOtherEmail}
           tool={sandboxTool}
           pendingOrigin={pendingOriginAirport}
           routeColor={sandboxColor}
@@ -1661,6 +2660,14 @@ export default function App() {
           }}
           onOpenChangelog={() => setChangelogOpen(true)}
           onOpenPublish={() => setPublishSandboxOpen(true)}
+          onChangeStagingSaveNote={setStagingSaveNote}
+          onSaveStaging={(forceOverwrite) =>
+            handleSaveToStaging(sandboxNetwork, { forceOverwrite })
+          }
+          onReloadStaging={handleReloadLatestStaging}
+          onTakeOverStagingLock={handleTakeOverStagingLock}
+          onOpenStagingManager={() => setStagingManagerOpen(true)}
+          onOpenPromoteStaging={() => setPromoteStagingOpen(true)}
           onExit={handleExitEditMode}
         />
       )}
@@ -1690,7 +2697,12 @@ export default function App() {
 
       {/* DEAT LOADER Attention Pop-Up (Top-Left Inset) */}
       <DeatLoaderPopup
-        hidden={sandboxMode || pinPickerActive || Boolean(selectedAirport || selectedRouteObj)}
+        hidden={
+          sandboxMode ||
+          isStagingWorkspace ||
+          pinPickerActive ||
+          Boolean(selectedAirport || selectedRouteObj)
+        }
         onOpenLoaderGuide={() => setLoaderModalOpen(true)}
       />
 
@@ -1701,8 +2713,8 @@ export default function App() {
           selectedRoute={selectedRouteObj}
           selectedRouteKey={selectedRouteKey}
           routeReversed={selectedRouteReversed}
-          allAirports={networkData.airports}
-          allRoutes={networkData.routes}
+          allAirports={workspaceBaselineData.airports}
+          allRoutes={workspaceBaselineData.routes}
           onSelectAirport={(ap) => {
             setSelectedAirportIcao(ap.icao);
             setSelectedRouteKey(null);
@@ -1907,9 +2919,57 @@ export default function App() {
         />
       )}
 
+      {/* Shared Staging Manager Modal (Init / Save Slots / Handoff History / Backup Rollback) */}
+      {isAdminUnlocked && (
+        <StagingWorkspaceModal
+          open={stagingManagerOpen}
+          stagingDoc={stagingDoc}
+          backupDoc={backupDoc}
+          saveSlots={saveSlots}
+          slotsPermissionError={slotsPermissionError}
+          liveAirportCount={networkData.airports.length}
+          liveRouteCount={networkData.routes.length}
+          busy={stagingSaving || publishing}
+          onInitializeStaging={handleInitializeStaging}
+          onDeleteStaging={handleDeleteStaging}
+          onOpenPromote={() => {
+            setStagingManagerOpen(false);
+            setPromoteStagingOpen(true);
+          }}
+          onRestoreBackup={handleRestoreLiveFromBackup}
+          onSaveSlot={handleSaveSlot}
+          onOverwriteSlot={handleOverwriteSlot}
+          onRenameSlot={handleRenameSlot}
+          onDeleteSlot={handleDeleteSlot}
+          onLoadSlotIntoStaging={handleLoadSlotIntoStaging}
+          onClose={() => setStagingManagerOpen(false)}
+        />
+      )}
+
+      {/* Safe Staging -> Live Cutover Modal */}
+      {isAdminUnlocked && stagingDoc && (
+        <PromoteStagingModal
+          open={promoteStagingOpen}
+          diff={stagingVsLiveDiff}
+          liveAirportCount={networkData.airports.length}
+          liveRouteCount={networkData.routes.length}
+          stagingAirportCount={stagingDoc.data.airports.length}
+          stagingRouteCount={stagingDoc.data.routes.length}
+          stagingRevision={stagingDoc.revision}
+          hasUnsavedLocalEdits={isStagingWorkspace && sandboxMode && sandboxDiff.totalChanges > 0}
+          promoting={publishing}
+          onConfirmPromote={handlePromoteStagingToLive}
+          onClose={() => setPromoteStagingOpen(false)}
+        />
+      )}
+
       {/* Network Editor Modal */}
       <NetworkEditorModal
         open={editorOpen}
+        workspace={adminWorkspace}
+        stagingRevision={stagingDoc?.revision ?? null}
+        stagingSaveNote={stagingSaveNote}
+        lockedByOtherEmail={stagingLockedByOtherEmail}
         firebaseReady={firebaseReady}
         adminEmail={currentUser?.email || null}
         draft={draft}
@@ -1918,7 +2978,7 @@ export default function App() {
         canUndo={undoStack.length > 0}
         canRedo={redoStack.length > 0}
         remoteConflict={remoteConflict}
-        publishing={publishing}
+        publishing={publishing || stagingSaving}
         pickedCoords={pickedCoords}
         onClearPickedCoords={() => setPickedCoords(null)}
         onStartPinPicker={() => {
@@ -1931,6 +2991,8 @@ export default function App() {
         onDiscardDraft={handleDiscardDraft}
         onReloadRemote={handleReloadRemote}
         onDismissConflict={() => setRemoteConflict(false)}
+        onChangeStagingSaveNote={setStagingSaveNote}
+        onTakeOverStagingLock={handleTakeOverStagingLock}
         onApplyLocalAndClose={handleCloseEditor}
         onPublish={handlePublishEditor}
         onSignOut={handleAdminSignOut}

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   Filter,
+  GitBranch,
   Lock,
   LogOut,
   PenTool,
@@ -9,7 +10,7 @@ import {
   Table2,
   X,
 } from 'lucide-react';
-import { Airport, FilterState, SyncState } from '../types/network';
+import { AdminWorkspace, Airport, FilterState, SyncState } from '../types/network';
 import { formatCityName } from '../utils/networkUtils';
 
 interface TopBarProps {
@@ -22,6 +23,9 @@ interface TopBarProps {
   routeCount: number;
   sandboxMode: boolean;
   sandboxRouteCount: number;
+  workspace: AdminWorkspace;
+  stagingExists: boolean;
+  stagingRevision: number | null;
   isAdminUnlocked: boolean;
   firebaseReady: boolean;
   adminEmail: string | null;
@@ -31,6 +35,7 @@ interface TopBarProps {
   onChangeFilter: (patch: Partial<FilterState>) => void;
   onResetFilters: () => void;
   onJumpToAirport: (airport: Airport) => void;
+  onChangeWorkspace: (ws: AdminWorkspace) => void;
   onToggleSandbox: () => void;
   onOpenNetworkEditor: () => void;
   onOpenAdminLogin: () => void;
@@ -47,6 +52,9 @@ export function TopBar({
   routeCount,
   sandboxMode,
   sandboxRouteCount,
+  workspace,
+  stagingExists,
+  stagingRevision,
   isAdminUnlocked,
   firebaseReady,
   adminEmail,
@@ -56,6 +64,7 @@ export function TopBar({
   onChangeFilter,
   onResetFilters,
   onJumpToAirport,
+  onChangeWorkspace,
   onToggleSandbox,
   onOpenNetworkEditor,
   onOpenAdminLogin,
@@ -153,16 +162,26 @@ export function TopBar({
             ? 'bg-[var(--ink-muted)]'
             : 'bg-[var(--err)]';
 
+  const isStaging = isAdminUnlocked && workspace === 'staging';
+
   return (
     <>
       <header className="fixed top-3 inset-x-3 sm:inset-x-4 z-30 pointer-events-none flex items-center justify-between gap-2.5">
         {/* Left Floating Brand & Network Summary Island */}
         <div
           className={`apple-glass pointer-events-auto flex h-11 items-center overflow-hidden rounded-2xl transition-colors min-w-0 shrink-0 ${
-            sandboxMode ? '!border-amber-500/90' : ''
+            isStaging
+              ? '!border-violet-600/85'
+              : sandboxMode
+                ? '!border-amber-500/90'
+                : ''
           }`}
         >
-          <div className="flex h-full items-center gap-1.5 bg-[#EE1C25] pl-3 pr-3.5 text-white shrink-0">
+          <div
+            className={`flex h-full items-center gap-1.5 pl-3 pr-3.5 text-white shrink-0 transition-colors ${
+              isStaging ? 'bg-violet-600' : 'bg-[#EE1C25]'
+            }`}
+          >
             <img
               src="./assets/aistudio/deatlogo_5deb94bb.svg"
               alt="DEAT logo"
@@ -175,11 +194,17 @@ export function TopBar({
 
           <div className="hidden md:flex flex-col min-w-0 px-3.5">
             <span className="text-[11.5px] font-bold italic tracking-tight text-[var(--ink)] leading-tight whitespace-nowrap">
-              {sandboxMode ? 'Edit Mode · Local Only' : 'Global Network'}
+              {isStaging
+                ? sandboxMode
+                  ? 'Staging · Edit Mode'
+                  : `Staging Overhaul${stagingRevision ? ` · rev #${stagingRevision}` : ''}`
+                : sandboxMode
+                  ? 'Edit Mode · Local Only'
+                  : 'Global Network'}
             </span>
             <span className="font-mono text-[10px] tabular-nums text-[var(--ink-muted)] leading-tight mt-0.5 whitespace-nowrap">
               {sandboxMode
-                ? `${activeAirportCount} ${activeAirportCount === 1 ? 'airport' : 'airports'} · ${sandboxRouteCount} local routes`
+                ? `${activeAirportCount} ${activeAirportCount === 1 ? 'airport' : 'airports'} · ${sandboxRouteCount} ${isStaging ? 'staging' : 'local'} routes`
                 : `${activeAirportCount} ${activeAirportCount === 1 ? 'airport' : 'airports'} · ${routeCount} ${routeCount === 1 ? 'route' : 'routes'}`}
             </span>
           </div>
@@ -189,8 +214,14 @@ export function TopBar({
               className="hidden sm:flex items-center gap-1.5 md:border-l md:border-black/[0.08] dark:md:border-white/[0.1] px-2.5 md:pr-3.5 font-mono text-[10px] font-medium whitespace-nowrap"
               title="Database connection status"
             >
-              <span className={`h-1.5 w-1.5 rounded-full shrink-0 ${syncDotClass}`} />
-              <span className={syncColorClass}>{syncText}</span>
+              <span
+                className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                  isStaging ? 'bg-violet-500' : syncDotClass
+                }`}
+              />
+              <span className={isStaging ? 'text-violet-700 dark:text-violet-400 font-semibold' : syncColorClass}>
+                {syncText}
+              </span>
             </div>
           )}
         </div>
@@ -198,7 +229,11 @@ export function TopBar({
         {/* Right Floating Search, Filter & Controls Bar */}
         <div
           className={`apple-glass pointer-events-auto flex h-11 items-center gap-1.5 rounded-2xl px-1.5 transition-colors min-w-0 ${
-            sandboxMode ? '!border-amber-500/75' : ''
+            isStaging
+              ? '!border-violet-600/75'
+              : sandboxMode
+                ? '!border-amber-500/75'
+                : ''
           }`}
         >
           {/* Quick Airport Search */}
@@ -411,18 +446,66 @@ export function TopBar({
             )}
           </button>
 
-          {/* Admin-Only Edit Mode & Network Editor */}
+          {/* Admin-Only Workspace Switcher, Edit Mode & Network Editor */}
           {isAdminUnlocked && (
             <>
+              <div
+                role="group"
+                aria-label="Admin workspace switcher"
+                className="hidden sm:flex h-8 items-center rounded-xl border border-black/[0.08] dark:border-white/[0.1] bg-black/[0.04] dark:bg-white/[0.06] p-0.5 shrink-0"
+              >
+                <button
+                  type="button"
+                  onClick={() => onChangeWorkspace('live')}
+                  aria-pressed={workspace === 'live'}
+                  title="View and manage the public Live network"
+                  className={`inline-flex h-7 items-center rounded-[9px] px-2.5 font-mono text-[10.5px] font-semibold transition-all whitespace-nowrap ${
+                    workspace === 'live'
+                      ? 'bg-[var(--surface)] text-[var(--ink)] shadow-sm'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  Live
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeWorkspace('staging')}
+                  aria-pressed={workspace === 'staging'}
+                  title="Switch to the shared Staging Overhaul workspace (never affects live pilots)"
+                  className={`inline-flex h-7 items-center gap-1.5 rounded-[9px] px-2.5 font-mono text-[10.5px] font-semibold transition-all whitespace-nowrap ${
+                    workspace === 'staging'
+                      ? 'bg-violet-600 text-white shadow-[0_3px_10px_-3px_rgba(124,58,237,0.55)]'
+                      : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                  }`}
+                >
+                  <GitBranch className="h-3 w-3 shrink-0" />
+                  <span>Staging</span>
+                  {stagingExists && workspace !== 'staging' && (
+                    <span
+                      className="h-1.5 w-1.5 rounded-full bg-violet-500 shrink-0"
+                      title="Active staging overhaul in progress"
+                    />
+                  )}
+                </button>
+              </div>
+
               <button
                 type="button"
                 onClick={onToggleSandbox}
                 aria-pressed={sandboxMode}
-                title="Open Edit Mode workspace (Admin only)"
+                title={
+                  isStaging
+                    ? 'Open Staging Edit Mode (saves to shared Staging)'
+                    : 'Open Edit Mode workspace (Admin only)'
+                }
                 className={`inline-flex h-8 items-center gap-1.5 rounded-xl px-3 font-mono text-[11px] font-semibold transition-all active:scale-[0.98] whitespace-nowrap shrink-0 ${
-                  sandboxMode
-                    ? 'bg-amber-600 text-white shadow-[0_4px_12px_-3px_rgba(217,119,6,0.45)] hover:bg-amber-700'
-                    : 'bg-[#EE1C25] text-white shadow-[0_4px_12px_-3px_rgba(238,28,37,0.45)] hover:bg-[#d8161f]'
+                  isStaging
+                    ? sandboxMode
+                      ? 'bg-violet-700 text-white shadow-[0_4px_12px_-3px_rgba(109,40,217,0.55)] hover:bg-violet-800'
+                      : 'bg-violet-600 text-white shadow-[0_4px_12px_-3px_rgba(124,58,237,0.45)] hover:bg-violet-700'
+                    : sandboxMode
+                      ? 'bg-amber-600 text-white shadow-[0_4px_12px_-3px_rgba(217,119,6,0.45)] hover:bg-amber-700'
+                      : 'bg-[#EE1C25] text-white shadow-[0_4px_12px_-3px_rgba(238,28,37,0.45)] hover:bg-[#d8161f]'
                 }`}
               >
                 <PenTool className="h-3.5 w-3.5" />
@@ -431,11 +514,15 @@ export function TopBar({
               <button
                 type="button"
                 onClick={onOpenNetworkEditor}
-                title="Open Network Editor (Admin only)"
+                title={
+                  isStaging
+                    ? 'Open Network Editor for Staging Overhaul'
+                    : 'Open Network Editor (Admin only)'
+                }
                 className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-black/[0.08] dark:border-white/[0.1] bg-black/[0.04] dark:bg-white/[0.07] px-2.5 font-mono text-[11px] font-semibold text-[var(--ink)] hover:bg-black/[0.07] dark:hover:bg-white/[0.11] transition-colors whitespace-nowrap shrink-0"
               >
                 <Table2 className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Network Editor</span>
+                <span className="hidden xl:inline">Network Editor</span>
               </button>
             </>
           )}
@@ -584,6 +671,37 @@ export function TopBar({
               <div className="pt-3 border-t border-black/[0.07] dark:border-white/[0.09] space-y-2">
                 {isAdminUnlocked ? (
                   <>
+                    <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-black/[0.08] dark:border-white/[0.1] bg-black/[0.03] dark:bg-white/[0.05] p-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onChangeWorkspace('live');
+                          setMobileDrawerOpen(false);
+                        }}
+                        className={`h-8 rounded-lg font-mono text-xs font-semibold transition-colors ${
+                          workspace === 'live'
+                            ? 'bg-[var(--surface)] text-[var(--ink)] shadow-sm'
+                            : 'text-[var(--ink-muted)]'
+                        }`}
+                      >
+                        Live Network
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onChangeWorkspace('staging');
+                          setMobileDrawerOpen(false);
+                        }}
+                        className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg font-mono text-xs font-semibold transition-colors ${
+                          workspace === 'staging'
+                            ? 'bg-violet-600 text-white'
+                            : 'text-[var(--ink-muted)]'
+                        }`}
+                      >
+                        <GitBranch className="h-3.5 w-3.5" />
+                        <span>Staging</span>
+                      </button>
+                    </div>
                     <button
                       type="button"
                       onClick={() => {
@@ -591,9 +709,11 @@ export function TopBar({
                         setMobileDrawerOpen(false);
                       }}
                       className={`flex h-10 w-full items-center justify-center gap-2 rounded-xl font-mono text-xs font-semibold transition-colors ${
-                        sandboxMode
-                          ? 'bg-amber-600 text-white hover:bg-amber-700'
-                          : 'bg-[#EE1C25] text-white hover:bg-[#d8161f]'
+                        isStaging
+                          ? 'bg-violet-600 text-white hover:bg-violet-700'
+                          : sandboxMode
+                            ? 'bg-amber-600 text-white hover:bg-amber-700'
+                            : 'bg-[#EE1C25] text-white hover:bg-[#d8161f]'
                       }`}
                     >
                       <PenTool className="h-4 w-4" />

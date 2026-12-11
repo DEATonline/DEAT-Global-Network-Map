@@ -1,13 +1,17 @@
 import React, { useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronRight,
   CloudUpload,
   Download,
   Eraser,
   Eye,
+  GitBranch,
   Hash,
+  History,
   Layers,
+  Lock,
   MapPinPlus,
   MousePointer2,
   PanelLeftClose,
@@ -15,8 +19,10 @@ import {
   PenTool,
   Pin,
   Redo2,
+  Rocket,
   RotateCcw,
   Route,
+  Save,
   Settings2,
   SlidersHorizontal,
   Trash2,
@@ -27,6 +33,7 @@ import {
 } from 'lucide-react';
 import {
   AdminOverlayState,
+  AdminWorkspace,
   Airport,
   NetworkDiffSummary,
   RouteSector,
@@ -38,6 +45,12 @@ import { formatCityName } from '../utils/networkUtils';
 interface SandboxBarProps {
   active: boolean;
   collapsed: boolean;
+  workspace: AdminWorkspace;
+  stagingRevision: number | null;
+  stagingSaving: boolean;
+  stagingSaveNote: string;
+  stagingConflict: boolean;
+  lockedByOtherEmail: string | null;
   tool: SandboxTool;
   pendingOrigin: Airport | null;
   routeColor: string;
@@ -77,12 +90,24 @@ interface SandboxBarProps {
   onInspectRoute: (route: RouteSector) => void;
   onOpenChangelog: () => void;
   onOpenPublish: () => void;
+  onChangeStagingSaveNote: (note: string) => void;
+  onSaveStaging: (forceOverwrite?: boolean) => void;
+  onReloadStaging: () => void;
+  onTakeOverStagingLock: () => void;
+  onOpenStagingManager: () => void;
+  onOpenPromoteStaging: () => void;
   onExit: () => void;
 }
 
 export function SandboxBar({
   active,
   collapsed,
+  workspace,
+  stagingRevision,
+  stagingSaving,
+  stagingSaveNote,
+  stagingConflict,
+  lockedByOtherEmail,
   tool,
   pendingOrigin,
   routeColor,
@@ -122,12 +147,21 @@ export function SandboxBar({
   onInspectRoute,
   onOpenChangelog,
   onOpenPublish,
+  onChangeStagingSaveNote,
+  onSaveStaging,
+  onReloadStaging,
+  onTakeOverStagingLock,
+  onOpenStagingManager,
+  onOpenPromoteStaging,
   onExit,
 }: SandboxBarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [changesExpanded, setChangesExpanded] = useState(false);
 
   if (!active) return null;
+
+  const isStaging = workspace === 'staging';
+  const isLockedOut = isStaging && Boolean(lockedByOtherEmail);
 
   const tools = [
     {
@@ -305,17 +339,27 @@ export function SandboxBar({
             </button>
             <button
               type="button"
-              disabled={diff.totalChanges === 0}
-              onClick={onOpenPublish}
+              disabled={diff.totalChanges === 0 || (isStaging && (stagingSaving || isLockedOut))}
+              onClick={isStaging ? () => onSaveStaging(false) : onOpenPublish}
               title={
-                diff.totalChanges > 0
-                  ? `Publish ${diff.totalChanges} change(s)`
-                  : 'No unpublished changes'
+                isStaging
+                  ? isLockedOut
+                    ? `Locked by ${lockedByOtherEmail}`
+                    : diff.totalChanges > 0
+                      ? `Save ${diff.totalChanges} change(s) to Staging`
+                      : 'Matches shared Staging'
+                  : diff.totalChanges > 0
+                    ? `Publish ${diff.totalChanges} change(s)`
+                    : 'No unpublished changes'
               }
-              aria-label="Publish changes"
-              className="relative inline-flex h-9 w-9 items-center justify-center rounded bg-[#EE1C25] text-white hover:bg-[#cc121a] disabled:opacity-35 transition-colors"
+              aria-label={isStaging ? 'Save to Staging' : 'Publish changes'}
+              className={`relative inline-flex h-9 w-9 items-center justify-center rounded text-white disabled:opacity-35 transition-colors ${
+                isStaging
+                  ? 'bg-violet-600 hover:bg-violet-700'
+                  : 'bg-[#EE1C25] hover:bg-[#cc121a]'
+              }`}
             >
-              <CloudUpload className="h-4 w-4" />
+              {isStaging ? <Save className="h-4 w-4" /> : <CloudUpload className="h-4 w-4" />}
               {diff.totalChanges > 0 && (
                 <span className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-sm bg-[var(--ink)] px-1 font-mono text-[9px] font-bold tabular-nums text-[var(--surface)]">
                   {diff.totalChanges}
@@ -347,20 +391,35 @@ export function SandboxBar({
         className="apple-glass fixed top-[74px] bottom-3.5 left-3 sm:left-4 z-30 flex w-[272px] max-w-[86vw] flex-col overflow-hidden rounded-[22px]"
       >
         {/* Header */}
-        <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-3 shrink-0">
+        <div
+          className={`flex items-center justify-between gap-2 border-b px-4 py-3 shrink-0 ${
+            isStaging
+              ? 'border-violet-500/25 bg-violet-500/[0.06] dark:bg-violet-500/[0.12]'
+              : 'border-[var(--border)]'
+          }`}
+        >
           <div className="min-w-0">
-            <div className="flex items-baseline gap-2">
-              <h2 className="text-sm font-bold tracking-tight text-[var(--ink)]">
-                Edit Mode
+            <div className="flex items-center gap-2">
+              {isStaging && (
+                <GitBranch className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400 shrink-0" />
+              )}
+              <h2 className="text-sm font-bold tracking-tight text-[var(--ink)] truncate">
+                {isStaging ? 'Staging Edit' : 'Edit Mode'}
               </h2>
-              <button
-                type="button"
-                onClick={onOpenChangelog}
-                title="View Edit Mode changelog"
-                className="font-mono text-[11px] font-semibold tabular-nums text-[var(--ink-muted)] hover:text-[#EE1C25] underline-offset-2 hover:underline transition-colors"
-              >
-                {version}
-              </button>
+              {isStaging && stagingRevision ? (
+                <span className="font-mono text-[10px] font-bold text-violet-700 dark:text-violet-300 shrink-0">
+                  rev #{stagingRevision}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenChangelog}
+                  title="View Edit Mode changelog"
+                  className="font-mono text-[11px] font-semibold tabular-nums text-[var(--ink-muted)] hover:text-[#EE1C25] underline-offset-2 hover:underline transition-colors"
+                >
+                  {version}
+                </button>
+              )}
             </div>
             <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[var(--ink-muted)] truncate">
               {airports.length} airports · {routes.length} routes
@@ -741,6 +800,50 @@ export function SandboxBar({
 
           {/* Section 4: Live Diff & Jump-to-Change Inspector */}
           <section className="px-4 py-3.5 space-y-2">
+            {isLockedOut && (
+              <div className="rounded-xl border border-amber-500/50 bg-amber-500/10 p-2.5 space-y-2 text-[11px]">
+                <div className="flex items-start gap-1.5 text-amber-900 dark:text-amber-200 font-medium">
+                  <Lock className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                  <span className="break-words">
+                    Currently being edited by <strong>{lockedByOtherEmail}</strong>.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onTakeOverStagingLock}
+                  className="w-full rounded-lg bg-amber-600 px-2.5 py-1.5 font-mono text-[10.5px] font-semibold text-white hover:bg-amber-700 transition-colors"
+                >
+                  Take Over Edit Lock
+                </button>
+              </div>
+            )}
+
+            {isStaging && stagingConflict && (
+              <div className="rounded-xl border border-red-500/45 bg-red-500/10 p-2.5 space-y-2 text-[11px]">
+                <div className="flex items-start gap-1.5 text-[var(--err)] font-medium">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                  <span>Another admin saved a newer Staging revision.</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={onReloadStaging}
+                    className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2 py-1 font-mono text-[10px] font-semibold text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  >
+                    Reload Latest
+                  </button>
+                  <button
+                    type="button"
+                    disabled={stagingSaving}
+                    onClick={() => onSaveStaging(true)}
+                    className="rounded-lg bg-violet-600 px-2 py-1 font-mono text-[10px] font-semibold text-white hover:bg-violet-700"
+                  >
+                    Force Save
+                  </button>
+                </div>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={() => setChangesExpanded((v) => !v)}
@@ -749,10 +852,14 @@ export function SandboxBar({
             >
               <div className="min-w-0">
                 <h3 className="text-xs font-semibold text-[var(--ink-secondary)]">
-                  Unpublished changes
+                  {isStaging ? 'Unsaved staging changes' : 'Unpublished changes'}
                 </h3>
                 <p className="mt-0.5 font-mono text-[11px] tabular-nums text-[var(--ink-muted)] truncate">
-                  {diff.totalChanges === 0 ? 'Matches live map' : diffParts.join(' · ')}
+                  {diff.totalChanges === 0
+                    ? isStaging
+                      ? 'Matches shared staging'
+                      : 'Matches live map'
+                    : diffParts.join(' · ')}
                 </p>
               </div>
               {diff.totalChanges > 0 && (
@@ -913,11 +1020,15 @@ export function SandboxBar({
                 type="button"
                 onClick={onResetToLive}
                 disabled={diff.totalChanges === 0}
-                title="Discard local edits and reload live map"
+                title={
+                  isStaging
+                    ? 'Discard unsaved edits and reload shared Staging'
+                    : 'Discard local edits and reload live map'
+                }
                 className="inline-flex h-8 items-center justify-center gap-1.5 rounded border border-[var(--border)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)] disabled:opacity-40 transition-colors whitespace-nowrap"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                <span>Reset live</span>
+                <span>{isStaging ? 'Revert' : 'Reset live'}</span>
               </button>
             </div>
           </section>
@@ -925,25 +1036,79 @@ export function SandboxBar({
 
         {/* Pinned Footer CTA */}
         <div className="border-t border-[var(--border)] bg-[var(--surface)] px-4 py-3 shrink-0 space-y-2">
-          <button
-            type="button"
-            disabled={diff.totalChanges === 0}
-            onClick={onOpenPublish}
-            title={
-              firebaseReady
-                ? 'Choose how to publish Edit Mode changes to the live map'
-                : 'Choose how to apply Edit Mode changes locally'
-            }
-            className="flex h-9 w-full items-center justify-center gap-2 rounded bg-[#EE1C25] px-4 text-xs font-semibold text-white hover:bg-[#cc121a] disabled:opacity-40 transition-colors whitespace-nowrap"
-          >
-            <CloudUpload className="h-4 w-4" />
-            <span>
-              Publish changes{diff.totalChanges > 0 ? ` (${diff.totalChanges})` : ''}
-            </span>
-          </button>
-          <p className="text-center font-mono text-[10px] text-[var(--ink-muted)]">
-            Local only until published · Shortcuts: D E A X
-          </p>
+          {isStaging ? (
+            <>
+              <input
+                type="text"
+                value={stagingSaveNote}
+                onChange={(e) => onChangeStagingSaveNote(e.target.value)}
+                placeholder="Save note for teammates (optional)..."
+                aria-label="Staging handoff save note"
+                className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-2.5 text-[11px] text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-violet-600 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={diff.totalChanges === 0 || stagingSaving || isLockedOut}
+                onClick={() => onSaveStaging(false)}
+                title={
+                  isLockedOut
+                    ? `Editing locked by ${lockedByOtherEmail}`
+                    : 'Save changes to the shared Staging overhaul workspace (Live stays untouched)'
+                }
+                className="flex h-9 w-full items-center justify-center gap-2 rounded-lg bg-violet-600 px-4 text-xs font-semibold text-white hover:bg-violet-700 disabled:opacity-40 transition-colors whitespace-nowrap"
+              >
+                <Save className="h-3.5 w-3.5" />
+                <span>
+                  {stagingSaving
+                    ? 'Saving to Staging...'
+                    : `Save to Staging${diff.totalChanges > 0 ? ` (${diff.totalChanges})` : ''}`}
+                </span>
+              </button>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={onOpenStagingManager}
+                  className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface-alt)] px-2 font-mono text-[10.5px] font-semibold text-[var(--ink)] hover:bg-[var(--border)]/40 transition-colors whitespace-nowrap"
+                >
+                  <History className="h-3 w-3 text-violet-600 dark:text-violet-400" />
+                  <span>Slots & Log</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenPromoteStaging}
+                  className="inline-flex h-8 items-center justify-center gap-1 rounded-lg border border-red-500/35 bg-red-500/[0.06] px-2 font-mono text-[10.5px] font-semibold text-[#EE1C25] hover:bg-red-500/12 transition-colors whitespace-nowrap"
+                >
+                  <Rocket className="h-3 w-3" />
+                  <span>Go Live</span>
+                </button>
+              </div>
+              <p className="text-center font-mono text-[10px] text-[var(--ink-muted)]">
+                Shared Staging · Live map untouched
+              </p>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                disabled={diff.totalChanges === 0}
+                onClick={onOpenPublish}
+                title={
+                  firebaseReady
+                    ? 'Choose how to publish Edit Mode changes to the live map'
+                    : 'Choose how to apply Edit Mode changes locally'
+                }
+                className="flex h-9 w-full items-center justify-center gap-2 rounded bg-[#EE1C25] px-4 text-xs font-semibold text-white hover:bg-[#cc121a] disabled:opacity-40 transition-colors whitespace-nowrap"
+              >
+                <CloudUpload className="h-4 w-4" />
+                <span>
+                  Publish changes{diff.totalChanges > 0 ? ` (${diff.totalChanges})` : ''}
+                </span>
+              </button>
+              <p className="text-center font-mono text-[10px] text-[var(--ink-muted)]">
+                Local only until published · Shortcuts: D E A X
+              </p>
+            </>
+          )}
         </div>
       </aside>
     </>

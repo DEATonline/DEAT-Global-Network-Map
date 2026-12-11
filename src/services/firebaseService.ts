@@ -10,23 +10,60 @@ import {
 import {
   getFirestore,
   Firestore,
+  collection,
+  CollectionReference,
   doc,
   getDoc,
   setDoc,
+  deleteDoc,
   onSnapshot,
+  runTransaction,
   DocumentReference,
   Unsubscribe,
 } from 'firebase/firestore';
-import { FirebaseWebConfig, NetworkData } from '../types/network';
+import {
+  BackupDocument,
+  FirebaseWebConfig,
+  NetworkData,
+  NetworkSaveSlot,
+  StagingDocument,
+  StagingHistoryEntry,
+  StagingLock,
+} from '../types/network';
 import { sanitizeNetworkPayload } from '../utils/networkUtils';
 
 const FIRESTORE_COLLECTION = 'networkState';
-const FIRESTORE_DOC_ID = 'default';
+const FIRESTORE_SLOTS_COLLECTION = 'networkSlots';
+const FIRESTORE_LIVE_DOC_ID = 'default';
+const FIRESTORE_STAGING_DOC_ID = 'staging';
+const FIRESTORE_BACKUP_DOC_ID = 'backup';
+const FIRESTORE_LOCK_DOC_ID = 'stagingLock';
+
+export const STAGING_LOCK_TTL_MS = 3 * 60_000;
+const MAX_HISTORY_ENTRIES = 15;
+
+export class StagingRevisionConflictError extends Error {
+  readonly remoteRevision: number;
+  readonly remoteUpdatedByEmail: string;
+
+  constructor(remoteRevision: number, remoteUpdatedByEmail: string) {
+    super(
+      `Staging was updated to rev #${remoteRevision} by ${remoteUpdatedByEmail || 'another admin'}. Reload or force save to continue.`,
+    );
+    this.name = 'StagingRevisionConflictError';
+    this.remoteRevision = remoteRevision;
+    this.remoteUpdatedByEmail = remoteUpdatedByEmail;
+  }
+}
 
 let appInstance: FirebaseApp | null = null;
 let authInstance: Auth | null = null;
 let dbInstance: Firestore | null = null;
-let stateDocRef: DocumentReference | null = null;
+let liveDocRef: DocumentReference | null = null;
+let stagingDocRef: DocumentReference | null = null;
+let backupDocRef: DocumentReference | null = null;
+let lockDocRef: DocumentReference | null = null;
+let slotsColRef: CollectionReference | null = null;
 
 function resolveFirebaseConfig(): FirebaseWebConfig | null {
   const fromWindow = typeof window !== 'undefined' ? window.FIREBASE_CONFIG : undefined;
@@ -72,7 +109,11 @@ export function initFirebaseClient(): boolean {
     appInstance = getApps().length ? getApps()[0] : initializeApp(cfg);
     authInstance = getAuth(appInstance);
     dbInstance = getFirestore(appInstance);
-    stateDocRef = doc(dbInstance, FIRESTORE_COLLECTION, FIRESTORE_DOC_ID);
+    liveDocRef = doc(dbInstance, FIRESTORE_COLLECTION, FIRESTORE_LIVE_DOC_ID);
+    stagingDocRef = doc(dbInstance, FIRESTORE_COLLECTION, FIRESTORE_STAGING_DOC_ID);
+    backupDocRef = doc(dbInstance, FIRESTORE_COLLECTION, FIRESTORE_BACKUP_DOC_ID);
+    lockDocRef = doc(dbInstance, FIRESTORE_COLLECTION, FIRESTORE_LOCK_DOC_ID);
+    slotsColRef = collection(dbInstance, FIRESTORE_SLOTS_COLLECTION);
     return true;
   } catch (err) {
     console.error('Firebase init error:', err);
@@ -96,7 +137,8 @@ export async function signInAdmin(email: string, password: string): Promise<User
     const cred = await signInWithEmailAndPassword(authInstance, email, password);
     return cred.user;
   } catch (err: unknown) {
-    const code = typeof err === 'object' && err && 'code' in err ? String((err as { code: unknown }).code) : '';
+    const code =
+      typeof err === 'object' && err && 'code' in err ? String((err as { code: unknown }).code) : '';
     if (code === 'auth/too-many-requests') {
       throw new Error('Too many failed attempts. Please wait a moment and try again.');
     }
@@ -114,8 +156,8 @@ export async function signOutAdmin(): Promise<void> {
 }
 
 export async function fetchInitialNetworkState(): Promise<NetworkData | null> {
-  if (!stateDocRef) return null;
-  const snap = await getDoc(stateDocRef);
+  if (!liveDocRef) return null;
+  const snap = await getDoc(liveDocRef);
   if (snap.exists() && snap.data()?.payload) {
     return sanitizeNetworkPayload(snap.data().payload);
   }
@@ -126,11 +168,11 @@ export function subscribeNetworkState(
   onUpdate: (data: NetworkData, meta: { updatedAt?: string; updatedBy?: string }) => void,
   onError: (code: string) => void,
 ): Unsubscribe {
-  if (!stateDocRef) {
+  if (!liveDocRef) {
     return () => {};
   }
   return onSnapshot(
-    stateDocRef,
+    liveDocRef,
     (docSnap) => {
       if (docSnap.exists() && docSnap.data()?.payload) {
         const raw = docSnap.data();
@@ -148,14 +190,14 @@ export function subscribeNetworkState(
 }
 
 export async function publishNetworkState(data: NetworkData, user: User | null): Promise<void> {
-  if (!stateDocRef) {
+  if (!liveDocRef) {
     throw new Error('Firebase is not configured in firebase-config.js.');
   }
   if (!user) {
     throw new Error('Please sign in with your admin account before publishing.');
   }
 
-  await setDoc(stateDocRef, {
+  await setDoc(liveDocRef, {
     payload: {
       airports: data.airports,
       routes: data.routes,
@@ -163,4 +205,508 @@ export async function publishNetworkState(data: NetworkData, user: User | null):
     updatedAt: new Date().toISOString(),
     updatedBy: user.uid,
   });
+}
+
+function parseHistoryEntries(raw: unknown): StagingHistoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === 'object'))
+    .map((entry) => ({
+      revision: typeof entry.revision === 'number' ? entry.revision : 1,
+      savedAt: typeof entry.savedAt === 'string' ? entry.savedAt : '',
+      savedByEmail: typeof entry.savedByEmail === 'string' ? entry.savedByEmail : 'Admin',
+      note: typeof entry.note === 'string' ? entry.note : '',
+      airportCount: typeof entry.airportCount === 'number' ? entry.airportCount : 0,
+      routeCount: typeof entry.routeCount === 'number' ? entry.routeCount : 0,
+    }))
+    .slice(0, MAX_HISTORY_ENTRIES);
+}
+
+function parseStagingDoc(raw: Record<string, unknown>): StagingDocument | null {
+  if (!raw.payload) return null;
+  const data = sanitizeNetworkPayload(raw.payload);
+  return {
+    data,
+    revision: typeof raw.revision === 'number' && Number.isFinite(raw.revision) ? raw.revision : 1,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+    updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : '',
+    updatedByEmail:
+      typeof raw.updatedByEmail === 'string' && raw.updatedByEmail.trim()
+        ? raw.updatedByEmail
+        : 'Admin',
+    note: typeof raw.note === 'string' ? raw.note : '',
+    history: parseHistoryEntries(raw.history),
+  };
+}
+
+export function subscribeStagingState(
+  onUpdate: (docData: StagingDocument | null) => void,
+  onError: (message: string) => void,
+): Unsubscribe {
+  if (!stagingDocRef) {
+    onUpdate(null);
+    return () => {};
+  }
+  return onSnapshot(
+    stagingDocRef,
+    (docSnap) => {
+      if (!docSnap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      onUpdate(parseStagingDoc(docSnap.data() as Record<string, unknown>));
+    },
+    (err) => {
+      console.error('Firestore staging read error:', err);
+      onError(err.code ? err.code.toUpperCase() : 'STAGING_READ_ERR');
+    },
+  );
+}
+
+export async function initializeStagingState(
+  data: NetworkData,
+  user: User | null,
+  note: string,
+): Promise<StagingDocument> {
+  if (!stagingDocRef) {
+    throw new Error('Firebase is not configured.');
+  }
+  if (!user) {
+    throw new Error('Please sign in with your admin account first.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const email = user.email || user.uid;
+  const cleanNote = note.trim() || 'Initialized staging overhaul workspace';
+  const historyEntry: StagingHistoryEntry = {
+    revision: 1,
+    savedAt: nowIso,
+    savedByEmail: email,
+    note: cleanNote,
+    airportCount: data.airports.length,
+    routeCount: data.routes.length,
+  };
+
+  await setDoc(stagingDocRef, {
+    payload: {
+      airports: data.airports,
+      routes: data.routes,
+    },
+    revision: 1,
+    updatedAt: nowIso,
+    updatedBy: user.uid,
+    updatedByEmail: email,
+    note: cleanNote,
+    history: [historyEntry],
+  });
+
+  return {
+    data,
+    revision: 1,
+    updatedAt: nowIso,
+    updatedBy: user.uid,
+    updatedByEmail: email,
+    note: cleanNote,
+    history: [historyEntry],
+  };
+}
+
+export async function saveStagingState(
+  data: NetworkData,
+  user: User | null,
+  options: {
+    expectedRevision: number | null;
+    note?: string;
+    forceOverwrite?: boolean;
+  },
+): Promise<StagingDocument> {
+  if (!dbInstance || !stagingDocRef) {
+    throw new Error('Firebase is not configured.');
+  }
+  if (!user) {
+    throw new Error('Please sign in with your admin account before saving.');
+  }
+
+  const email = user.email || user.uid;
+  const cleanNote = (options.note || '').trim();
+  const nowIso = new Date().toISOString();
+
+  return runTransaction(dbInstance, async (tx) => {
+    const snap = await tx.get(stagingDocRef!);
+    const existing = snap.exists() ? parseStagingDoc(snap.data() as Record<string, unknown>) : null;
+    const currentRevision = existing?.revision ?? 0;
+
+    if (
+      !options.forceOverwrite &&
+      options.expectedRevision !== null &&
+      existing &&
+      currentRevision !== options.expectedRevision
+    ) {
+      throw new StagingRevisionConflictError(currentRevision, existing.updatedByEmail);
+    }
+
+    const nextRevision = currentRevision + 1;
+    const historyEntry: StagingHistoryEntry = {
+      revision: nextRevision,
+      savedAt: nowIso,
+      savedByEmail: email,
+      note: cleanNote || 'Saved staging changes',
+      airportCount: data.airports.length,
+      routeCount: data.routes.length,
+    };
+    const nextHistory = [historyEntry, ...(existing?.history ?? [])].slice(0, MAX_HISTORY_ENTRIES);
+
+    tx.set(stagingDocRef!, {
+      payload: {
+        airports: data.airports,
+        routes: data.routes,
+      },
+      revision: nextRevision,
+      updatedAt: nowIso,
+      updatedBy: user.uid,
+      updatedByEmail: email,
+      note: historyEntry.note,
+      history: nextHistory,
+    });
+
+    return {
+      data,
+      revision: nextRevision,
+      updatedAt: nowIso,
+      updatedBy: user.uid,
+      updatedByEmail: email,
+      note: historyEntry.note,
+      history: nextHistory,
+    };
+  });
+}
+
+export async function deleteStagingState(user: User | null): Promise<void> {
+  if (!stagingDocRef) {
+    throw new Error('Firebase is not configured.');
+  }
+  if (!user) {
+    throw new Error('Please sign in with your admin account first.');
+  }
+  await deleteDoc(stagingDocRef);
+}
+
+export function subscribeStagingLock(
+  onUpdate: (lock: StagingLock | null) => void,
+): Unsubscribe {
+  if (!lockDocRef) {
+    onUpdate(null);
+    return () => {};
+  }
+  return onSnapshot(
+    lockDocRef,
+    (docSnap) => {
+      if (!docSnap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const raw = docSnap.data() as Record<string, unknown>;
+      if (typeof raw.holderUid !== 'string' || typeof raw.sessionId !== 'string') {
+        onUpdate(null);
+        return;
+      }
+      onUpdate({
+        holderUid: raw.holderUid,
+        holderEmail: typeof raw.holderEmail === 'string' ? raw.holderEmail : 'Admin',
+        sessionId: raw.sessionId,
+        lockedAt: typeof raw.lockedAt === 'string' ? raw.lockedAt : '',
+        heartbeatAt: typeof raw.heartbeatAt === 'number' ? raw.heartbeatAt : 0,
+      });
+    },
+    () => {
+      // Lock presence errors should never block the app
+    },
+  );
+}
+
+export function isStagingLockActive(lock: StagingLock | null, now = Date.now()): boolean {
+  if (!lock) return false;
+  return now - lock.heartbeatAt < STAGING_LOCK_TTL_MS;
+}
+
+export async function acquireStagingLock(
+  user: User | null,
+  sessionId: string,
+): Promise<StagingLock | null> {
+  if (!lockDocRef || !user) return null;
+  const now = Date.now();
+  const lock: StagingLock = {
+    holderUid: user.uid,
+    holderEmail: user.email || user.uid,
+    sessionId,
+    lockedAt: new Date(now).toISOString(),
+    heartbeatAt: now,
+  };
+  await setDoc(lockDocRef, lock);
+  return lock;
+}
+
+export async function heartbeatStagingLock(
+  user: User | null,
+  sessionId: string,
+): Promise<void> {
+  if (!dbInstance || !lockDocRef || !user) return;
+  try {
+    await runTransaction(dbInstance, async (tx) => {
+      const snap = await tx.get(lockDocRef!);
+      if (!snap.exists()) return;
+      const raw = snap.data() as Record<string, unknown>;
+      if (raw.sessionId !== sessionId) return;
+      tx.set(lockDocRef!, {
+        ...raw,
+        heartbeatAt: Date.now(),
+      });
+    });
+  } catch {
+    // Ignore transient heartbeat failures
+  }
+}
+
+export async function releaseStagingLock(sessionId: string): Promise<void> {
+  if (!dbInstance || !lockDocRef) return;
+  try {
+    await runTransaction(dbInstance, async (tx) => {
+      const snap = await tx.get(lockDocRef!);
+      if (!snap.exists()) return;
+      const raw = snap.data() as Record<string, unknown>;
+      if (raw.sessionId === sessionId) {
+        tx.delete(lockDocRef!);
+      }
+    });
+  } catch {
+    // Ignore release failures on sign-out or unload
+  }
+}
+
+export function subscribeBackupState(
+  onUpdate: (backup: BackupDocument | null) => void,
+): Unsubscribe {
+  if (!backupDocRef) {
+    onUpdate(null);
+    return () => {};
+  }
+  return onSnapshot(
+    backupDocRef,
+    (docSnap) => {
+      if (!docSnap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      const raw = docSnap.data() as Record<string, unknown>;
+      if (!raw.payload) {
+        onUpdate(null);
+        return;
+      }
+      onUpdate({
+        data: sanitizeNetworkPayload(raw.payload),
+        updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+        updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : '',
+        updatedByEmail:
+          typeof raw.updatedByEmail === 'string' && raw.updatedByEmail.trim()
+            ? raw.updatedByEmail
+            : 'Admin',
+        reason: typeof raw.reason === 'string' ? raw.reason : 'Automatic pre-overhaul backup',
+      });
+    },
+    () => {
+      // Ignore backup read errors
+    },
+  );
+}
+
+export async function promoteStagingToLive(
+  stagingData: NetworkData,
+  currentLiveData: NetworkData,
+  user: User | null,
+): Promise<void> {
+  if (!dbInstance || !liveDocRef || !backupDocRef) {
+    throw new Error('Firebase is not configured.');
+  }
+  if (!user) {
+    throw new Error('Please sign in with your admin account before promoting to live.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const email = user.email || user.uid;
+
+  // Atomically back up current live data and promote staging to live in one transaction
+  await runTransaction(dbInstance, async (tx) => {
+    const liveSnap = await tx.get(liveDocRef!);
+    const latestLive =
+      liveSnap.exists() && liveSnap.data()?.payload
+        ? sanitizeNetworkPayload(liveSnap.data()!.payload)
+        : currentLiveData;
+
+    tx.set(backupDocRef!, {
+      payload: {
+        airports: latestLive.airports,
+        routes: latestLive.routes,
+      },
+      updatedAt: nowIso,
+      updatedBy: user.uid,
+      updatedByEmail: email,
+      reason: 'Automatic backup before Staging Overhaul cutover',
+    });
+
+    tx.set(liveDocRef!, {
+      payload: {
+        airports: stagingData.airports,
+        routes: stagingData.routes,
+      },
+      updatedAt: nowIso,
+      updatedBy: user.uid,
+    });
+  });
+}
+
+export async function restoreLiveFromBackup(
+  backupData: NetworkData,
+  user: User | null,
+): Promise<void> {
+  if (!liveDocRef) {
+    throw new Error('Firebase is not configured.');
+  }
+  if (!user) {
+    throw new Error('Please sign in with your admin account first.');
+  }
+
+  await setDoc(liveDocRef, {
+    payload: {
+      airports: backupData.airports,
+      routes: backupData.routes,
+    },
+    updatedAt: new Date().toISOString(),
+    updatedBy: user.uid,
+  });
+}
+
+function parseSlotDoc(id: string, raw: Record<string, unknown>): NetworkSaveSlot | null {
+  if (!raw.payload) return null;
+  return {
+    id,
+    name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : id,
+    note: typeof raw.note === 'string' ? raw.note : '',
+    source: raw.source === 'live' ? 'live' : 'staging',
+    data: sanitizeNetworkPayload(raw.payload),
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+    updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : '',
+    updatedByEmail:
+      typeof raw.updatedByEmail === 'string' && raw.updatedByEmail.trim()
+        ? raw.updatedByEmail
+        : 'Admin',
+  };
+}
+
+export function subscribeNetworkSlots(
+  onUpdate: (slots: NetworkSaveSlot[]) => void,
+  onError: (code: string) => void,
+): Unsubscribe {
+  if (!slotsColRef) {
+    onUpdate([]);
+    return () => {};
+  }
+  return onSnapshot(
+    slotsColRef,
+    (snap) => {
+      const items: NetworkSaveSlot[] = [];
+      snap.forEach((docSnap) => {
+        const parsed = parseSlotDoc(docSnap.id, docSnap.data() as Record<string, unknown>);
+        if (parsed) items.push(parsed);
+      });
+      items.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+      onUpdate(items);
+    },
+    (err) => {
+      console.error('Firestore slots read error:', err);
+      onError(err.code ? err.code.toUpperCase() : 'SLOTS_READ_ERR');
+    },
+  );
+}
+
+export async function saveNetworkSlot(
+  params: {
+    id?: string;
+    name: string;
+    note?: string;
+    source: 'staging' | 'live';
+    data: NetworkData;
+  },
+  user: User | null,
+): Promise<NetworkSaveSlot> {
+  if (!dbInstance) {
+    throw new Error('Firebase is not configured.');
+  }
+  if (!user) {
+    throw new Error('Please sign in with your admin account first.');
+  }
+
+  const cleanName = params.name.trim();
+  if (!cleanName) {
+    throw new Error('Please enter a name for the save slot.');
+  }
+
+  const slotId =
+    params.id ||
+    `slot-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const nowIso = new Date().toISOString();
+  const email = user.email || user.uid;
+  const cleanNote = (params.note || '').trim();
+  const cleaned = sanitizeNetworkPayload(params.data);
+
+  const slotRef = doc(dbInstance, FIRESTORE_SLOTS_COLLECTION, slotId);
+  await setDoc(slotRef, {
+    name: cleanName,
+    note: cleanNote,
+    source: params.source,
+    payload: {
+      airports: cleaned.airports,
+      routes: cleaned.routes,
+    },
+    updatedAt: nowIso,
+    updatedBy: user.uid,
+    updatedByEmail: email,
+  });
+
+  return {
+    id: slotId,
+    name: cleanName,
+    note: cleanNote,
+    source: params.source,
+    data: cleaned,
+    updatedAt: nowIso,
+    updatedBy: user.uid,
+    updatedByEmail: email,
+  };
+}
+
+export async function renameNetworkSlot(
+  slot: NetworkSaveSlot,
+  nextName: string,
+  user: User | null,
+): Promise<NetworkSaveSlot> {
+  return saveNetworkSlot(
+    {
+      id: slot.id,
+      name: nextName,
+      note: slot.note,
+      source: slot.source,
+      data: slot.data,
+    },
+    user,
+  );
+}
+
+export async function deleteNetworkSlot(slotId: string, user: User | null): Promise<void> {
+  if (!dbInstance) {
+    throw new Error('Firebase is not configured.');
+  }
+  if (!user) {
+    throw new Error('Please sign in with your admin account first.');
+  }
+  await deleteDoc(doc(dbInstance, FIRESTORE_SLOTS_COLLECTION, slotId));
 }

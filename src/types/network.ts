@@ -76,6 +76,56 @@ export interface FilterState {
 
 export type SyncState = 'synced' | 'saving' | 'local' | 'preview' | 'error';
 
+export type AdminWorkspace = 'live' | 'staging';
+
+export type StagingInitMode = 'clone-live' | 'airports-only' | 'empty';
+
+export interface StagingHistoryEntry {
+  revision: number;
+  savedAt: string;
+  savedByEmail: string;
+  note: string;
+  airportCount: number;
+  routeCount: number;
+}
+
+export interface StagingDocument {
+  data: NetworkData;
+  revision: number;
+  updatedAt: string;
+  updatedBy: string;
+  updatedByEmail: string;
+  note: string;
+  history: StagingHistoryEntry[];
+}
+
+export interface StagingLock {
+  holderUid: string;
+  holderEmail: string;
+  sessionId: string;
+  lockedAt: string;
+  heartbeatAt: number;
+}
+
+export interface BackupDocument {
+  data: NetworkData;
+  updatedAt: string;
+  updatedBy: string;
+  updatedByEmail: string;
+  reason: string;
+}
+
+export interface NetworkSaveSlot {
+  id: string;
+  name: string;
+  note: string;
+  source: 'staging' | 'live';
+  data: NetworkData;
+  updatedAt: string;
+  updatedBy: string;
+  updatedByEmail: string;
+}
+
 export interface ToastMessage {
   id: string;
   tone: 'info' | 'success' | 'warning' | 'error';
