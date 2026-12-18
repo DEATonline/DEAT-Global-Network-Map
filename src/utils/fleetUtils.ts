@@ -1,4 +1,4 @@
-import { FleetAircraft, FleetData } from '../types/network';
+import { FleetAircraft, FleetAircraftLiveState, FleetData } from '../types/network';
 
 const MAX_FLEET_AIRCRAFT = 500;
 
@@ -16,6 +16,25 @@ export function normalizeIcaoField(raw: string): string {
   return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
 }
 
+function extractRawAircraftList(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj.aircrafts)) return obj.aircrafts;
+    if (
+      obj.payload &&
+      typeof obj.payload === 'object' &&
+      Array.isArray((obj.payload as Record<string, unknown>).aircrafts)
+    ) {
+      return (obj.payload as Record<string, unknown>).aircrafts as unknown[];
+    }
+  }
+  return [];
+}
+
+/**
+ * Sanitizes the FIXED fleet roster fields stored in Firebase (fleetState/default).
+ */
 export function sanitizeFleetAircraft(raw: unknown): FleetAircraft | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -23,6 +42,56 @@ export function sanitizeFleetAircraft(raw: unknown): FleetAircraft | null {
   const registration =
     typeof obj.registration === 'string' ? normalizeRegistration(obj.registration) : '';
   if (!registration) return null;
+
+  const rawId = typeof obj.id === 'string' ? obj.id.trim().slice(0, 80) : '';
+  const id = rawId || `manual-${registration.toLowerCase()}`;
+
+  const aircraftType =
+    typeof obj.aircraftType === 'string' ? obj.aircraftType.trim().slice(0, 80) : '';
+
+  const simbriefAirframe =
+    typeof obj.simbriefAirframe === 'string'
+      ? obj.simbriefAirframe.trim().toUpperCase().slice(0, 24)
+      : '';
+
+  const category =
+    typeof obj.category === 'string' && obj.category.trim()
+      ? obj.category.trim().toUpperCase().slice(0, 40)
+      : 'AIRLINERS';
+
+  return {
+    id,
+    registration,
+    aircraftType,
+    simbriefAirframe,
+    category,
+  };
+}
+
+/**
+ * Sanitizes the DYNAMIC live operational fields fetched from Pilops via DEAT Loader.
+ * Returns null if the object does not look like a live Pilops record (no dynamic fields present).
+ */
+export function sanitizeFleetLiveState(raw: unknown): FleetAircraftLiveState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+
+  const registration =
+    typeof obj.registration === 'string' ? normalizeRegistration(obj.registration) : '';
+  if (!registration) return null;
+
+  const hasDynamicSignal =
+    'currentLocation' in obj ||
+    'defaultLocation' in obj ||
+    'status' in obj ||
+    'parked' in obj ||
+    'seats' in obj ||
+    'fuel' in obj ||
+    'fuelCapacity' in obj ||
+    'fuelPercent' in obj ||
+    'isInsideOperatingArea' in obj;
+
+  if (!hasDynamicSignal) return null;
 
   const rawId = typeof obj.id === 'string' ? obj.id.trim().slice(0, 80) : '';
   const id = rawId || `manual-${registration.toLowerCase()}`;
@@ -38,19 +107,6 @@ export function sanitizeFleetAircraft(raw: unknown): FleetAircraft | null {
       : 'AVAILABLE';
 
   const parked = Boolean(obj.parked);
-
-  const aircraftType =
-    typeof obj.aircraftType === 'string' ? obj.aircraftType.trim().slice(0, 80) : '';
-
-  const simbriefAirframe =
-    typeof obj.simbriefAirframe === 'string'
-      ? obj.simbriefAirframe.trim().toUpperCase().slice(0, 24)
-      : '';
-
-  const category =
-    typeof obj.category === 'string' && obj.category.trim()
-      ? obj.category.trim().toUpperCase().slice(0, 40)
-      : 'AIRLINERS';
 
   const seats = Math.round(toNonNegativeNumber(obj.seats, 0));
   const fuel = Math.round(toNonNegativeNumber(obj.fuel, 0) * 100) / 100;
@@ -75,34 +131,16 @@ export function sanitizeFleetAircraft(raw: unknown): FleetAircraft | null {
     defaultLocation,
     status,
     parked,
-    aircraftType,
-    simbriefAirframe,
-    category,
+    isInsideOperatingArea,
     seats,
     fuel,
     fuelCapacity,
     fuelPercent,
-    isInsideOperatingArea,
   };
 }
 
 export function sanitizeFleetPayload(raw: unknown): FleetData {
-  let list: unknown[] = [];
-  if (Array.isArray(raw)) {
-    list = raw;
-  } else if (raw && typeof raw === 'object') {
-    const obj = raw as Record<string, unknown>;
-    if (Array.isArray(obj.aircrafts)) {
-      list = obj.aircrafts;
-    } else if (
-      obj.payload &&
-      typeof obj.payload === 'object' &&
-      Array.isArray((obj.payload as Record<string, unknown>).aircrafts)
-    ) {
-      list = (obj.payload as Record<string, unknown>).aircrafts as unknown[];
-    }
-  }
-
+  const list = extractRawAircraftList(raw);
   const seenById = new Set<string>();
   const seenByReg = new Set<string>();
   const aircrafts: FleetAircraft[] = [];
@@ -122,6 +160,27 @@ export function sanitizeFleetPayload(raw: unknown): FleetData {
   return { aircrafts };
 }
 
+export function sanitizeFleetLivePayload(raw: unknown): FleetAircraftLiveState[] {
+  const list = extractRawAircraftList(raw);
+  const seenById = new Set<string>();
+  const seenByReg = new Set<string>();
+  const states: FleetAircraftLiveState[] = [];
+
+  for (const item of list) {
+    if (states.length >= MAX_FLEET_AIRCRAFT) break;
+    const cleaned = sanitizeFleetLiveState(item);
+    if (!cleaned) continue;
+    const idKey = cleaned.id.toLowerCase();
+    const regKey = cleaned.registration.toUpperCase();
+    if (seenById.has(idKey) || seenByReg.has(regKey)) continue;
+    seenById.add(idKey);
+    seenByReg.add(regKey);
+    states.push(cleaned);
+  }
+
+  return states;
+}
+
 export function cloneFleetData(data: FleetData): FleetData {
   return {
     aircrafts: data.aircrafts.map((a) => ({ ...a })),
@@ -132,18 +191,9 @@ export function areFleetAircraftEqual(a: FleetAircraft, b: FleetAircraft): boole
   return (
     a.id === b.id &&
     a.registration === b.registration &&
-    a.currentLocation === b.currentLocation &&
-    a.defaultLocation === b.defaultLocation &&
-    a.status === b.status &&
-    a.parked === b.parked &&
     a.aircraftType === b.aircraftType &&
     a.simbriefAirframe === b.simbriefAirframe &&
-    a.category === b.category &&
-    a.seats === b.seats &&
-    a.fuel === b.fuel &&
-    a.fuelCapacity === b.fuelCapacity &&
-    a.fuelPercent === b.fuelPercent &&
-    a.isInsideOperatingArea === b.isInsideOperatingArea
+    a.category === b.category
   );
 }
 
@@ -155,54 +205,95 @@ export function areFleetsEqual(a: FleetData, b: FleetData): boolean {
   return true;
 }
 
-export interface FleetMergePreview {
-  merged: FleetData;
-  addedCount: number;
-  updatedCount: number;
-  unchangedCount: number;
-  keptExistingCount: number;
+export function matchesAircraftIdentity(
+  a: { id: string; registration: string },
+  b: { id: string; registration: string },
+): boolean {
+  const aHasRealId = Boolean(a.id && !a.id.startsWith('manual-'));
+  const bHasRealId = Boolean(b.id && !b.id.startsWith('manual-'));
+  if (aHasRealId && bHasRealId && a.id === b.id) return true;
+  return a.registration.toUpperCase() === b.registration.toUpperCase();
 }
 
-export function mergeFleetImport(
+export interface FleetLiveLookup {
+  byId: Map<string, FleetAircraftLiveState>;
+  byReg: Map<string, FleetAircraftLiveState>;
+}
+
+export function buildLiveStateLookup(liveStates: FleetAircraftLiveState[]): FleetLiveLookup {
+  const byId = new Map<string, FleetAircraftLiveState>();
+  const byReg = new Map<string, FleetAircraftLiveState>();
+  for (const state of liveStates) {
+    if (state.id) byId.set(state.id, state);
+    if (state.registration) byReg.set(state.registration.toUpperCase(), state);
+  }
+  return { byId, byReg };
+}
+
+export function findLiveStateForAircraft(
+  aircraft: FleetAircraft,
+  lookup: FleetLiveLookup,
+): FleetAircraftLiveState | null {
+  if (aircraft.id && !aircraft.id.startsWith('manual-')) {
+    const byId = lookup.byId.get(aircraft.id);
+    if (byId) return byId;
+  }
+  return lookup.byReg.get(aircraft.registration.toUpperCase()) ?? null;
+}
+
+export interface FleetRosterImportDiff {
+  newAircraft: FleetAircraft[];
+  updatedFixedCount: number;
+  unchangedCount: number;
+  missingFromIncoming: FleetAircraft[];
+  addNewOnlyMerged: FleetData;
+  mergeAllMerged: FleetData;
+  replaceMerged: FleetData;
+}
+
+export function diffFleetRosterImport(
   current: FleetAircraft[],
   incoming: FleetAircraft[],
-): FleetMergePreview {
-  const next = current.map((a) => ({ ...a }));
-  const matchedExistingIndices = new Set<number>();
+): FleetRosterImportDiff {
+  const newAircraft: FleetAircraft[] = [];
+  const matchedCurrentIndices = new Set<number>();
+  const mergeAllNext = current.map((a) => ({ ...a }));
+  const addNewOnlyNext = current.map((a) => ({ ...a }));
 
-  let addedCount = 0;
-  let updatedCount = 0;
+  let updatedFixedCount = 0;
   let unchangedCount = 0;
 
   for (const item of incoming) {
-    const idx = next.findIndex(
-      (existing) =>
-        (item.id && existing.id && existing.id === item.id) ||
-        existing.registration.toUpperCase() === item.registration.toUpperCase(),
-    );
-
+    const idx = current.findIndex((existing) => matchesAircraftIdentity(existing, item));
     if (idx >= 0) {
-      matchedExistingIndices.add(idx);
-      if (areFleetAircraftEqual(next[idx], item)) {
+      matchedCurrentIndices.add(idx);
+      if (areFleetAircraftEqual(current[idx], item)) {
         unchangedCount += 1;
       } else {
-        next[idx] = { ...item };
-        updatedCount += 1;
+        mergeAllNext[idx] = { ...item };
+        updatedFixedCount += 1;
       }
-    } else if (next.length < MAX_FLEET_AIRCRAFT) {
-      next.push({ ...item });
-      addedCount += 1;
+    } else {
+      newAircraft.push({ ...item });
+      if (addNewOnlyNext.length < MAX_FLEET_AIRCRAFT) {
+        addNewOnlyNext.push({ ...item });
+      }
+      if (mergeAllNext.length < MAX_FLEET_AIRCRAFT) {
+        mergeAllNext.push({ ...item });
+      }
     }
   }
 
-  const keptExistingCount = Math.max(0, current.length - matchedExistingIndices.size);
+  const missingFromIncoming = current.filter((_, idx) => !matchedCurrentIndices.has(idx));
 
   return {
-    merged: { aircrafts: next },
-    addedCount,
-    updatedCount,
+    newAircraft,
+    updatedFixedCount,
     unchangedCount,
-    keptExistingCount,
+    missingFromIncoming,
+    addNewOnlyMerged: { aircrafts: addNewOnlyNext },
+    mergeAllMerged: { aircrafts: mergeAllNext },
+    replaceMerged: { aircrafts: incoming.map((a) => ({ ...a })) },
   };
 }
 

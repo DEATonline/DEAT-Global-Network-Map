@@ -1,5 +1,5 @@
-import { FleetAircraft } from '../types/network';
-import { sanitizeFleetPayload } from '../utils/fleetUtils';
+import { FleetAircraft, FleetAircraftLiveState } from '../types/network';
+import { sanitizeFleetLivePayload, sanitizeFleetPayload } from '../utils/fleetUtils';
 
 export const DEAT_MAP_ORIGIN = 'https://deatonline.github.io';
 
@@ -9,6 +9,7 @@ export interface DeatLoaderFleetResult {
   inDeatAirline: boolean;
   fetchedAt: number | null;
   aircrafts: FleetAircraft[];
+  liveStates: FleetAircraftLiveState[];
   error: string | null;
   wrongOrigin?: boolean;
 }
@@ -37,6 +38,7 @@ export function fetchDeatFleetFromLoader({
       inDeatAirline: false,
       fetchedAt: null,
       aircrafts: [],
+      liveStates: [],
       error: 'Browser window unavailable.',
     });
   }
@@ -48,8 +50,9 @@ export function fetchDeatFleetFromLoader({
       inDeatAirline: false,
       fetchedAt: null,
       aircrafts: [],
+      liveStates: [],
       wrongOrigin: true,
-      error: `DEAT Loader only bridges Pilops on ${DEAT_MAP_ORIGIN}. You can still import a JSON export here.`,
+      error: `DEAT Loader only bridges Pilops on ${DEAT_MAP_ORIGIN}. You can still import a JSON file here.`,
     });
   }
 
@@ -63,6 +66,7 @@ export function fetchDeatFleetFromLoader({
         inDeatAirline: false,
         fetchedAt: null,
         aircrafts: [],
+        liveStates: [],
         error: null,
       });
     }, timeoutMs);
@@ -82,16 +86,17 @@ export function fetchDeatFleetFromLoader({
       window.clearTimeout(timer);
       window.removeEventListener('message', onMessage);
 
-      const sanitized = sanitizeFleetPayload({
-        aircrafts: Array.isArray(msg.aircrafts) ? msg.aircrafts : [],
-      });
+      const rawList = Array.isArray(msg.aircrafts) ? msg.aircrafts : [];
+      const sanitizedRoster = sanitizeFleetPayload({ aircrafts: rawList });
+      const sanitizedLive = sanitizeFleetLivePayload({ aircrafts: rawList });
 
       resolve({
         installed: true,
         connected: Boolean(msg.connected),
         inDeatAirline: Boolean(msg.inDeatAirline),
         fetchedAt: typeof msg.fetchedAt === 'number' ? msg.fetchedAt : null,
-        aircrafts: sanitized.aircrafts,
+        aircrafts: sanitizedRoster.aircrafts,
+        liveStates: sanitizedLive,
         error: typeof msg.error === 'string' && msg.error.trim() ? msg.error.trim() : null,
       });
     }

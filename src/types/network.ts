@@ -130,18 +130,23 @@ export interface NetworkSaveSlot {
 export interface FleetAircraft {
   id: string;
   registration: string;
+  aircraftType: string;
+  simbriefAirframe: string;
+  category: string;
+}
+
+export interface FleetAircraftLiveState {
+  id: string;
+  registration: string;
   currentLocation: string;
   defaultLocation: string;
   status: string;
   parked: boolean;
-  aircraftType: string;
-  simbriefAirframe: string;
-  category: string;
+  isInsideOperatingArea: boolean;
   seats: number;
   fuel: number;
   fuelCapacity: number;
   fuelPercent: number;
-  isInsideOperatingArea: boolean;
 }
 
 export interface FleetData {
