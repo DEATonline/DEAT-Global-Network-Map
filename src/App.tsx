@@ -20,6 +20,8 @@ import {
   BackupDocument,
   DEFAULT_ROUTE_COLOR,
   FilterState,
+  FleetData,
+  FleetDocument,
   NetworkData,
   NetworkSaveSlot,
   RouteSector,
@@ -46,6 +48,11 @@ import {
   sanitizeNetworkPayload,
 } from './utils/networkUtils';
 import {
+  areFleetsEqual,
+  cloneFleetData,
+  sanitizeFleetPayload,
+} from './utils/fleetUtils';
+import {
   acquireStagingLock,
   deleteNetworkSlot,
   deleteStagingState,
@@ -55,6 +62,7 @@ import {
   initializeStagingState,
   isStagingLockActive,
   promoteStagingToLive,
+  publishFleetState,
   publishNetworkState,
   releaseStagingLock,
   renameNetworkSlot,
@@ -66,6 +74,7 @@ import {
   StagingRevisionConflictError,
   subscribeAuth,
   subscribeBackupState,
+  subscribeFleetState,
   subscribeNetworkSlots,
   subscribeNetworkState,
   subscribeStagingLock,
@@ -95,12 +104,14 @@ import { ChangelogModal, EDIT_MODE_VERSION } from './components/ChangelogModal';
 import { DiscordWelcomeModal } from './components/DiscordWelcomeModal';
 import { DeatLoaderInstallModal } from './components/DeatLoaderInstallModal';
 import { NetworkEditorModal } from './components/NetworkEditorModal';
+import { AircraftEditorModal } from './components/AircraftEditorModal';
 import { ToastContainer } from './components/ToastContainer';
 
 const PREVIEW_STORAGE_KEY = 'deat_preview_network_v1';
 const PREVIEW_STAGING_STORAGE_KEY = 'deat_preview_staging_v1';
 const PREVIEW_BACKUP_STORAGE_KEY = 'deat_preview_backup_v1';
 const PREVIEW_SLOTS_STORAGE_KEY = 'deat_preview_slots_v1';
+const PREVIEW_FLEET_STORAGE_KEY = 'deat_preview_fleet_v1';
 const DARK_MODE_STORAGE_KEY = 'deat_dark_mode';
 const DISCORD_WELCOME_SEEN_KEY = 'deat_welcome_guide_seen_v2';
 
@@ -256,6 +267,18 @@ export default function App() {
   const [slotsPermissionError, setSlotsPermissionError] = useState(false);
   const [lockClockNow, setLockClockNow] = useState(() => Date.now());
 
+  // Admin-only Aircraft Fleet Editor state (stored in fleetState/default)
+  const [fleetDoc, setFleetDoc] = useState<FleetDocument | null>(null);
+  const [fleetEditorOpen, setFleetEditorOpen] = useState(false);
+  const [fleetDraft, setFleetDraft] = useState<FleetData>({ aircrafts: [] });
+  const [fleetDraftFetchedAt, setFleetDraftFetchedAt] = useState<number | null>(null);
+  const [fleetUndoStack, setFleetUndoStack] = useState<FleetData[]>([]);
+  const [fleetRedoStack, setFleetRedoStack] = useState<FleetData[]>([]);
+  const [fleetRemoteConflict, setFleetRemoteConflict] = useState(false);
+  const [latestRemoteFleet, setLatestRemoteFleet] = useState<FleetDocument | null>(null);
+  const [fleetPermissionError, setFleetPermissionError] = useState(false);
+  const [fleetPublishing, setFleetPublishing] = useState(false);
+
   // Theme state
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -341,12 +364,24 @@ export default function App() {
     [draft, sandboxInitialized, sandboxNetwork, workspaceBaselineData],
   );
 
+  const fleetData = useMemo<FleetData>(
+    () => fleetDoc?.data ?? { aircrafts: [] },
+    [fleetDoc],
+  );
+
+  const fleetIsDirty = useMemo(
+    () => !areFleetsEqual(fleetDraft, fleetData),
+    [fleetDraft, fleetData],
+  );
+
   const editorStateRef = useRef({
     editorOpen: false,
     isDirty: false,
     isStaging: false,
     sandboxMode: false,
     sandboxDirty: false,
+    fleetEditorOpen: false,
+    fleetIsDirty: false,
   });
 
   // Boot Firebase (preserving existing window.FIREBASE_CONFIG & networkState/default)
@@ -393,6 +428,19 @@ export default function App() {
             );
           }
         }
+        const rawFleet = localStorage.getItem(PREVIEW_FLEET_STORAGE_KEY);
+        if (rawFleet) {
+          const parsed = JSON.parse(rawFleet) as FleetDocument;
+          if (parsed && parsed.data) {
+            const sanitizedFleet = sanitizeFleetPayload(parsed.data);
+            setFleetDoc({
+              ...parsed,
+              data: sanitizedFleet,
+            });
+            setFleetDraft(cloneFleetData(sanitizedFleet));
+            setFleetDraftFetchedAt(parsed.pilopsFetchedAt ?? null);
+          }
+        }
       } catch {
         // ignore preview storage errors
       }
@@ -413,6 +461,15 @@ export default function App() {
         setBackupDoc(null);
         setSaveSlots([]);
         setSlotsPermissionError(false);
+        setFleetDoc(null);
+        setFleetDraft({ aircrafts: [] });
+        setFleetDraftFetchedAt(null);
+        setFleetUndoStack([]);
+        setFleetRedoStack([]);
+        setFleetEditorOpen(false);
+        setFleetRemoteConflict(false);
+        setLatestRemoteFleet(null);
+        setFleetPermissionError(false);
         setStagingManagerOpen(false);
         setPromoteStagingOpen(false);
         setStagingConflict(false);
@@ -531,11 +588,35 @@ export default function App() {
       },
     );
 
+    const unsubFleet = subscribeFleetState(
+      (incoming) => {
+        setFleetDoc(incoming);
+        setFleetPermissionError(false);
+        const incomingData = incoming?.data ?? { aircrafts: [] };
+        if (editorStateRef.current.fleetEditorOpen && editorStateRef.current.fleetIsDirty) {
+          setLatestRemoteFleet(incoming);
+          setFleetRemoteConflict(true);
+        } else {
+          setFleetDraft(cloneFleetData(incomingData));
+          setFleetDraftFetchedAt(incoming?.pilopsFetchedAt ?? null);
+          setFleetUndoStack([]);
+          setFleetRedoStack([]);
+          setFleetRemoteConflict(false);
+        }
+      },
+      (code) => {
+        if (code.includes('PERMISSION')) {
+          setFleetPermissionError(true);
+        }
+      },
+    );
+
     return () => {
       unsubStaging();
       unsubLock();
       unsubBackup();
       unsubSlots();
+      unsubFleet();
     };
   }, [firebaseReady, currentUser]);
 
@@ -625,8 +706,19 @@ export default function App() {
       isStaging: isStagingWorkspace,
       sandboxMode,
       sandboxDirty: sandboxMode && sandboxDiff.totalChanges > 0,
+      fleetEditorOpen,
+      fleetIsDirty,
     };
-  }, [editorOpen, pinPickerActive, isDirty, isStagingWorkspace, sandboxMode, sandboxDiff.totalChanges]);
+  }, [
+    editorOpen,
+    pinPickerActive,
+    isDirty,
+    isStagingWorkspace,
+    sandboxMode,
+    sandboxDiff.totalChanges,
+    fleetEditorOpen,
+    fleetIsDirty,
+  ]);
 
   // Sandbox mutation helper with undo/redo stack
   const updateSandboxNetwork = useCallback(
@@ -2216,6 +2308,130 @@ export default function App() {
     setEditorOpen(true);
   };
 
+  const handleOpenAircraftEditor = () => {
+    if (!isAdminUnlocked) {
+      setAuthOpen(true);
+      return;
+    }
+    if (!fleetIsDirty) {
+      setFleetDraft(cloneFleetData(fleetData));
+      setFleetDraftFetchedAt(fleetDoc?.pilopsFetchedAt ?? null);
+      setFleetUndoStack([]);
+      setFleetRedoStack([]);
+      setFleetRemoteConflict(false);
+    }
+    setFleetEditorOpen(true);
+  };
+
+  const handleUpdateFleetDraft = useCallback(
+    (updater: (prev: FleetData) => FleetData, fetchedAt?: number | null) => {
+      setFleetDraft((prev) => {
+        const next = updater(prev);
+        setFleetUndoStack((stack) => [...stack.slice(-29), cloneFleetData(prev)]);
+        setFleetRedoStack([]);
+        return next;
+      });
+      if (fetchedAt !== undefined) {
+        setFleetDraftFetchedAt(fetchedAt);
+      }
+    },
+    [],
+  );
+
+  const handleFleetUndo = useCallback(() => {
+    setFleetUndoStack((stack) => {
+      if (!stack.length) return stack;
+      const previous = stack[stack.length - 1];
+      setFleetDraft((curr) => {
+        setFleetRedoStack((r) => [...r, cloneFleetData(curr)]);
+        return previous;
+      });
+      return stack.slice(0, -1);
+    });
+  }, []);
+
+  const handleFleetRedo = useCallback(() => {
+    setFleetRedoStack((stack) => {
+      if (!stack.length) return stack;
+      const next = stack[stack.length - 1];
+      setFleetDraft((curr) => {
+        setFleetUndoStack((u) => [...u, cloneFleetData(curr)]);
+        return next;
+      });
+      return stack.slice(0, -1);
+    });
+  }, []);
+
+  const handleDiscardFleetDraft = useCallback(() => {
+    setFleetDraft(cloneFleetData(fleetData));
+    setFleetDraftFetchedAt(fleetDoc?.pilopsFetchedAt ?? null);
+    setFleetUndoStack([]);
+    setFleetRedoStack([]);
+    setFleetRemoteConflict(false);
+    pushToast('info', 'Reverted fleet draft to published aircraft list.');
+  }, [fleetData, fleetDoc, pushToast]);
+
+  const handleReloadRemoteFleet = useCallback(() => {
+    const src = latestRemoteFleet ?? fleetDoc;
+    setFleetDraft(cloneFleetData(src?.data ?? { aircrafts: [] }));
+    setFleetDraftFetchedAt(src?.pilopsFetchedAt ?? null);
+    setFleetUndoStack([]);
+    setFleetRedoStack([]);
+    setFleetRemoteConflict(false);
+    pushToast('info', 'Loaded latest fleet from Firebase.');
+  }, [latestRemoteFleet, fleetDoc, pushToast]);
+
+  const handlePublishFleet = async () => {
+    setFleetPublishing(true);
+    try {
+      const cleaned = sanitizeFleetPayload(fleetDraft);
+      if (firebaseReady) {
+        const saved = await publishFleetState(cleaned, currentUser, fleetDraftFetchedAt);
+        setFleetDoc(saved);
+        setFleetDraft(cloneFleetData(saved.data));
+        setFleetDraftFetchedAt(saved.pilopsFetchedAt);
+        setFleetUndoStack([]);
+        setFleetRedoStack([]);
+        setFleetRemoteConflict(false);
+        setFleetPermissionError(false);
+        pushToast(
+          'success',
+          `Published ${saved.data.aircrafts.length} aircraft to Firebase (fleetState/default).`,
+        );
+      } else {
+        const saved: FleetDocument = {
+          data: cleaned,
+          updatedAt: new Date().toISOString(),
+          updatedBy: 'local',
+          updatedByEmail: currentUser?.email || 'Local Admin',
+          pilopsFetchedAt: fleetDraftFetchedAt,
+        };
+        setFleetDoc(saved);
+        setFleetDraft(cloneFleetData(cleaned));
+        setFleetUndoStack([]);
+        setFleetRedoStack([]);
+        setFleetRemoteConflict(false);
+        try {
+          localStorage.setItem(PREVIEW_FLEET_STORAGE_KEY, JSON.stringify(saved));
+        } catch {
+          // ignore
+        }
+        pushToast(
+          'success',
+          `Saved ${cleaned.aircrafts.length} aircraft to local preview.`,
+        );
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : 'Failed to publish fleet changes.';
+      if (msg.toLowerCase().includes('permission')) {
+        setFleetPermissionError(true);
+      }
+      pushToast('error', msg);
+    } finally {
+      setFleetPublishing(false);
+    }
+  };
+
   // Admin Login handler (opens Auth modal directly from TopBar)
   const handleOpenAdminLogin = () => {
     setAuthOpen(true);
@@ -2241,6 +2457,15 @@ export default function App() {
     setBackupDoc(null);
     setSaveSlots([]);
     setSlotsPermissionError(false);
+    setFleetDoc(null);
+    setFleetDraft({ aircrafts: [] });
+    setFleetDraftFetchedAt(null);
+    setFleetUndoStack([]);
+    setFleetRedoStack([]);
+    setFleetEditorOpen(false);
+    setFleetRemoteConflict(false);
+    setLatestRemoteFleet(null);
+    setFleetPermissionError(false);
     setStagingManagerOpen(false);
     setPromoteStagingOpen(false);
     setEditorOpen(false);
@@ -2511,6 +2736,7 @@ export default function App() {
         onChangeWorkspace={handleChangeWorkspace}
         onToggleSandbox={handleToggleSandbox}
         onOpenNetworkEditor={handleOpenNetworkEditor}
+        onOpenAircraftEditor={handleOpenAircraftEditor}
         onOpenAdminLogin={handleOpenAdminLogin}
         onSignOutAdmin={handleAdminSignOut}
       />
@@ -2996,6 +3222,35 @@ export default function App() {
         onClose={handleCloseEditor}
         onNotify={pushToast}
       />
+
+      {/* Admin-Only Aircraft Editor Modal (fleetState/default + Pilops DEAT Loader Import) */}
+      {isAdminUnlocked && (
+        <AircraftEditorModal
+          open={fleetEditorOpen}
+          firebaseReady={firebaseReady}
+          adminEmail={currentUser?.email || null}
+          draft={fleetDraft}
+          isDirty={fleetIsDirty}
+          canUndo={fleetUndoStack.length > 0}
+          canRedo={fleetRedoStack.length > 0}
+          remoteConflict={fleetRemoteConflict}
+          fleetPermissionError={fleetPermissionError}
+          publishing={fleetPublishing}
+          lastUpdatedAt={fleetDoc?.updatedAt ?? null}
+          lastUpdatedByEmail={fleetDoc?.updatedByEmail ?? null}
+          pilopsFetchedAt={fleetDraftFetchedAt}
+          onUpdateDraft={handleUpdateFleetDraft}
+          onUndo={handleFleetUndo}
+          onRedo={handleFleetRedo}
+          onDiscardDraft={handleDiscardFleetDraft}
+          onReloadRemote={handleReloadRemoteFleet}
+          onDismissConflict={() => setFleetRemoteConflict(false)}
+          onPublish={handlePublishFleet}
+          onSignOut={handleAdminSignOut}
+          onClose={() => setFleetEditorOpen(false)}
+          onNotify={pushToast}
+        />
+      )}
 
       {/* Accessible Non-Blocking Toasts */}
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

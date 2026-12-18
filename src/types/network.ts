@@ -127,6 +127,35 @@ export interface NetworkSaveSlot {
   updatedByEmail: string;
 }
 
+export interface FleetAircraft {
+  id: string;
+  registration: string;
+  currentLocation: string;
+  defaultLocation: string;
+  status: string;
+  parked: boolean;
+  aircraftType: string;
+  simbriefAirframe: string;
+  category: string;
+  seats: number;
+  fuel: number;
+  fuelCapacity: number;
+  fuelPercent: number;
+  isInsideOperatingArea: boolean;
+}
+
+export interface FleetData {
+  aircrafts: FleetAircraft[];
+}
+
+export interface FleetDocument {
+  data: FleetData;
+  updatedAt: string;
+  updatedBy: string;
+  updatedByEmail: string;
+  pilopsFetchedAt: number | null;
+}
+
 export interface ToastMessage {
   id: string;
   tone: 'info' | 'success' | 'warning' | 'error';

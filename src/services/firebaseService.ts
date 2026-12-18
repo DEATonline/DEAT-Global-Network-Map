@@ -24,6 +24,8 @@ import {
 import {
   BackupDocument,
   FirebaseWebConfig,
+  FleetData,
+  FleetDocument,
   NetworkData,
   NetworkSaveSlot,
   StagingDocument,
@@ -31,13 +33,16 @@ import {
   StagingLock,
 } from '../types/network';
 import { sanitizeNetworkPayload } from '../utils/networkUtils';
+import { sanitizeFleetPayload } from '../utils/fleetUtils';
 
 const FIRESTORE_COLLECTION = 'networkState';
 const FIRESTORE_SLOTS_COLLECTION = 'networkSlots';
+const FIRESTORE_FLEET_COLLECTION = 'fleetState';
 const FIRESTORE_LIVE_DOC_ID = 'default';
 const FIRESTORE_STAGING_DOC_ID = 'staging';
 const FIRESTORE_BACKUP_DOC_ID = 'backup';
 const FIRESTORE_LOCK_DOC_ID = 'stagingLock';
+const FIRESTORE_FLEET_DOC_ID = 'default';
 
 export const STAGING_LOCK_TTL_MS = 3 * 60_000;
 const MAX_HISTORY_ENTRIES = 15;
@@ -64,6 +69,7 @@ let stagingDocRef: DocumentReference | null = null;
 let backupDocRef: DocumentReference | null = null;
 let lockDocRef: DocumentReference | null = null;
 let slotsColRef: CollectionReference | null = null;
+let fleetDocRef: DocumentReference | null = null;
 
 function resolveFirebaseConfig(): FirebaseWebConfig | null {
   const fromWindow = typeof window !== 'undefined' ? window.FIREBASE_CONFIG : undefined;
@@ -114,6 +120,7 @@ export function initFirebaseClient(): boolean {
     backupDocRef = doc(dbInstance, FIRESTORE_COLLECTION, FIRESTORE_BACKUP_DOC_ID);
     lockDocRef = doc(dbInstance, FIRESTORE_COLLECTION, FIRESTORE_LOCK_DOC_ID);
     slotsColRef = collection(dbInstance, FIRESTORE_SLOTS_COLLECTION);
+    fleetDocRef = doc(dbInstance, FIRESTORE_FLEET_COLLECTION, FIRESTORE_FLEET_DOC_ID);
     return true;
   } catch (err) {
     console.error('Firebase init error:', err);
@@ -710,3 +717,85 @@ export async function deleteNetworkSlot(slotId: string, user: User | null): Prom
   }
   await deleteDoc(doc(dbInstance, FIRESTORE_SLOTS_COLLECTION, slotId));
 }
+
+function parseFleetDoc(raw: Record<string, unknown>): FleetDocument | null {
+  if (!raw.payload && !Array.isArray(raw.aircrafts)) return null;
+  const data = sanitizeFleetPayload(raw.payload ?? raw);
+  return {
+    data,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
+    updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : '',
+    updatedByEmail:
+      typeof raw.updatedByEmail === 'string' && raw.updatedByEmail.trim()
+        ? raw.updatedByEmail
+        : 'Admin',
+    pilopsFetchedAt: typeof raw.pilopsFetchedAt === 'number' ? raw.pilopsFetchedAt : null,
+  };
+}
+
+export async function fetchInitialFleetState(): Promise<FleetDocument | null> {
+  if (!fleetDocRef) return null;
+  const snap = await getDoc(fleetDocRef);
+  if (!snap.exists()) return null;
+  return parseFleetDoc(snap.data() as Record<string, unknown>);
+}
+
+export function subscribeFleetState(
+  onUpdate: (doc: FleetDocument | null) => void,
+  onError?: (code: string) => void,
+): Unsubscribe {
+  if (!fleetDocRef) {
+    onUpdate(null);
+    return () => {};
+  }
+  return onSnapshot(
+    fleetDocRef,
+    (docSnap) => {
+      if (!docSnap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      onUpdate(parseFleetDoc(docSnap.data() as Record<string, unknown>));
+    },
+    (err) => {
+      console.error('Firestore fleet read error:', err);
+      if (onError) onError(err.code ? err.code.toUpperCase() : 'FLEET_READ_ERR');
+    },
+  );
+}
+
+export async function publishFleetState(
+  data: FleetData,
+  user: User | null,
+  pilopsFetchedAt: number | null = null,
+): Promise<FleetDocument> {
+  if (!fleetDocRef) {
+    throw new Error('Firebase is not configured.');
+  }
+  if (!user) {
+    throw new Error('Please sign in with your admin account first.');
+  }
+
+  const cleaned = sanitizeFleetPayload(data);
+  const nowIso = new Date().toISOString();
+  const email = user.email || user.uid;
+
+  await setDoc(fleetDocRef, {
+    payload: {
+      aircrafts: cleaned.aircrafts,
+    },
+    updatedAt: nowIso,
+    updatedBy: user.uid,
+    updatedByEmail: email,
+    pilopsFetchedAt,
+  });
+
+  return {
+    data: cleaned,
+    updatedAt: nowIso,
+    updatedBy: user.uid,
+    updatedByEmail: email,
+    pilopsFetchedAt,
+  };
+}
+
