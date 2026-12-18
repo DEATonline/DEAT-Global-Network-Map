@@ -36,12 +36,18 @@ import {
   AdminOverlayState,
   AdminWorkspace,
   Airport,
+  FleetAircraft,
   NetworkDiffSummary,
   RouteSector,
   SANDBOX_COLOR_PRESETS,
   SandboxTool,
 } from '../types/network';
-import { formatCityName } from '../utils/networkUtils';
+import { formatCityName, parseAircraftList } from '../utils/networkUtils';
+import {
+  collectKnownRouteGroups,
+  collectKnownRouteTypes,
+  resolveFleetForRoute,
+} from '../utils/fleetUtils';
 
 interface SandboxBarProps {
   active: boolean;
@@ -57,7 +63,9 @@ interface SandboxBarProps {
   routeColor: string;
   defaultAircraft: string;
   defaultRouteType: string;
+  defaultRouteGroup?: string;
   defaultCargoHopping: boolean;
+  fleetAircraft?: FleetAircraft[];
   pinOriginDraw: boolean;
   chainLegsDraw: boolean;
   version: string;
@@ -76,6 +84,7 @@ interface SandboxBarProps {
   onChangeColor: (color: string) => void;
   onChangeDefaultAircraft: (aircraft: string) => void;
   onChangeDefaultRouteType: (routeType: string) => void;
+  onChangeDefaultRouteGroup?: (routeGroup: string) => void;
   onToggleDefaultCargoHopping: () => void;
   onTogglePinOriginDraw: () => void;
   onToggleChainLegsDraw: () => void;
@@ -114,7 +123,9 @@ export function SandboxBar({
   routeColor,
   defaultAircraft,
   defaultRouteType,
+  defaultRouteGroup = '',
   defaultCargoHopping,
+  fleetAircraft = [],
   pinOriginDraw,
   chainLegsDraw,
   version,
@@ -133,6 +144,7 @@ export function SandboxBar({
   onChangeColor,
   onChangeDefaultAircraft,
   onChangeDefaultRouteType,
+  onChangeDefaultRouteGroup,
   onToggleDefaultCargoHopping,
   onTogglePinOriginDraw,
   onToggleChainLegsDraw,
@@ -163,6 +175,22 @@ export function SandboxBar({
 
   const isStaging = workspace === 'staging';
   const isLockedOut = isStaging && Boolean(lockedByOtherEmail);
+
+  const knownRouteGroups = collectKnownRouteGroups(routes, fleetAircraft);
+  const knownRouteTypes = collectKnownRouteTypes(routes, fleetAircraft);
+  const drawFleetResolution = resolveFleetForRoute(
+    {
+      origin: 'XXXX',
+      dest: 'YYYY',
+      aircraftTypes: parseAircraftList(defaultAircraft),
+      registrations: [],
+      type: defaultRouteType.trim() || 'Scheduled',
+      routeGroup: defaultRouteGroup.trim() || undefined,
+      color: routeColor,
+      remarks: '',
+    },
+    fleetAircraft,
+  );
 
   const tools = [
     {
@@ -630,25 +658,19 @@ export function SandboxBar({
                 </button>
               </div>
 
-              {/* Default Fleet & Route Type */}
-              <div className="grid grid-cols-2 gap-2">
-                <div className="space-y-1">
-                  <label
-                    htmlFor="edit-default-aircraft"
-                    className="block text-[11px] font-medium text-[var(--ink-muted)]"
-                  >
-                    Aircraft
-                  </label>
-                  <input
-                    id="edit-default-aircraft"
-                    type="text"
-                    value={defaultAircraft}
-                    onChange={(e) => onChangeDefaultAircraft(e.target.value)}
-                    placeholder="e.g. A320neo"
-                    className="h-8 w-full rounded border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[11px] text-[var(--ink)] outline-none focus:border-amber-500"
-                  />
-                </div>
+              {/* Default Route Type, Route Group & Fleet Preview */}
+              <datalist id="bar-rt-types-list">
+                {knownRouteTypes.map((t) => (
+                  <option key={t} value={t} />
+                ))}
+              </datalist>
+              <datalist id="bar-rt-groups-list">
+                {knownRouteGroups.map((g) => (
+                  <option key={g} value={g} />
+                ))}
+              </datalist>
 
+              <div className="grid grid-cols-2 gap-2">
                 <div className="space-y-1">
                   <label
                     htmlFor="edit-default-type"
@@ -659,13 +681,66 @@ export function SandboxBar({
                   <input
                     id="edit-default-type"
                     type="text"
+                    list="bar-rt-types-list"
                     value={defaultRouteType}
                     onChange={(e) => onChangeDefaultRouteType(e.target.value)}
                     placeholder="e.g. Scheduled"
                     className="h-8 w-full rounded border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[11px] text-[var(--ink)] outline-none focus:border-amber-500"
                   />
                 </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="edit-default-group"
+                    className="block text-[11px] font-medium text-violet-700 dark:text-violet-400"
+                  >
+                    Route group
+                  </label>
+                  <input
+                    id="edit-default-group"
+                    type="text"
+                    list="bar-rt-groups-list"
+                    value={defaultRouteGroup}
+                    onChange={(e) => onChangeDefaultRouteGroup?.(e.target.value)}
+                    placeholder="Optional"
+                    className="h-8 w-full rounded border border-violet-500/40 bg-[var(--surface)] px-2 font-mono text-[11px] text-[var(--ink)] outline-none focus:border-violet-600"
+                  />
+                </div>
               </div>
+
+              {drawFleetResolution.source !== 'legacy' ? (
+                <div
+                  className={`rounded border px-2 py-1.5 font-mono text-[10px] ${
+                    drawFleetResolution.source === 'group'
+                      ? 'border-violet-500/35 bg-violet-500/8 text-violet-800 dark:text-violet-300'
+                      : 'border-emerald-500/35 bg-emerald-500/8 text-emerald-800 dark:text-emerald-300'
+                  }`}
+                >
+                  <div className="font-semibold">
+                    Fleet Auto ({drawFleetResolution.matchedAircraft.length} aircraft)
+                  </div>
+                  <div className="truncate opacity-85" title={drawFleetResolution.aircraftTypes.join(', ')}>
+                    {drawFleetResolution.aircraftTypes.join(', ')}
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <label
+                    htmlFor="edit-default-aircraft"
+                    className="block text-[11px] font-medium text-[var(--ink-muted)]"
+                  >
+                    Legacy aircraft (fallback)
+                  </label>
+                  <input
+                    id="edit-default-aircraft"
+                    type="text"
+                    value={defaultAircraft}
+                    onChange={(e) => onChangeDefaultAircraft(e.target.value)}
+                    placeholder="e.g. Airbus A320neo"
+                    className="h-8 w-full rounded border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[11px] text-[var(--ink)] outline-none focus:border-amber-500"
+                  />
+                </div>
+              )}
 
               {/* Cargo Hopping Toggle */}
               <button

@@ -48,8 +48,10 @@ import {
   sanitizeNetworkPayload,
 } from './utils/networkUtils';
 import {
+  applyFleetAssignmentsToNetwork,
   areFleetsEqual,
   cloneFleetData,
+  resolveFleetForRoute,
   sanitizeFleetPayload,
 } from './utils/fleetUtils';
 import {
@@ -240,6 +242,7 @@ export default function App() {
   const [sandboxColor, setSandboxColor] = useState(DEFAULT_ROUTE_COLOR);
   const [sandboxDefaultAircraft, setSandboxDefaultAircraft] = useState('A320neo');
   const [sandboxDefaultRouteType, setSandboxDefaultRouteType] = useState('Proposed');
+  const [sandboxDefaultRouteGroup, setSandboxDefaultRouteGroup] = useState('');
   const [sandboxDefaultCargoHopping, setSandboxDefaultCargoHopping] = useState(false);
   const [sandboxPinOrigin, setSandboxPinOrigin] = useState(false);
   const [sandboxChainLegs, setSandboxChainLegs] = useState(false);
@@ -772,6 +775,7 @@ export default function App() {
       if (e.key === 'Escape') {
         if (
           editorOpen ||
+          fleetEditorOpen ||
           authOpen ||
           publishSandboxOpen ||
           stagingManagerOpen ||
@@ -807,6 +811,7 @@ export default function App() {
       if (
         sandboxMode &&
         !editorOpen &&
+        !fleetEditorOpen &&
         !authOpen &&
         !publishSandboxOpen &&
         !stagingManagerOpen &&
@@ -848,6 +853,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKey);
   }, [
     editorOpen,
+    fleetEditorOpen,
     authOpen,
     publishSandboxOpen,
     stagingManagerOpen,
@@ -1229,6 +1235,7 @@ export default function App() {
     setSandboxColor(DEFAULT_ROUTE_COLOR);
     setSandboxDefaultAircraft('A320neo');
     setSandboxDefaultRouteType('Proposed');
+    setSandboxDefaultRouteGroup('');
     setSandboxDefaultCargoHopping(false);
     setSandboxPinOrigin(false);
     setSandboxChainLegs(false);
@@ -1362,21 +1369,34 @@ export default function App() {
           const color = isValidHexColor(sandboxColor) ? sandboxColor : DEFAULT_ROUTE_COLOR;
           const aircraftList = parseAircraftList(sandboxDefaultAircraft);
           const cleanType = sandboxDefaultRouteType.trim() || 'Proposed';
+          const cleanGroup = sandboxDefaultRouteGroup.trim().slice(0, 48);
 
-          updateSandboxNetwork((prev) => {
-            const outbound: RouteSector = {
-              origin,
-              dest,
-              aircraftTypes: aircraftList.length ? aircraftList : ['A320neo'],
-              registrations: [],
-              type: cleanType,
-              remarks: '',
-              color,
-              active: true,
-              cargoHopping: sandboxDefaultCargoHopping,
-            };
-            return { ...prev, routes: [...prev.routes, outbound] };
-          });
+          const candidate: RouteSector = {
+            origin,
+            dest,
+            aircraftTypes: aircraftList.length ? aircraftList : ['A320neo'],
+            registrations: [],
+            type: cleanType,
+            ...(cleanGroup ? { routeGroup: cleanGroup } : {}),
+            remarks: '',
+            color,
+            active: true,
+            cargoHopping: sandboxDefaultCargoHopping,
+          };
+          const resolved = resolveFleetForRoute(candidate, fleetData.aircrafts);
+          const outbound: RouteSector =
+            resolved.source !== 'legacy'
+              ? {
+                  ...candidate,
+                  aircraftTypes: resolved.aircraftTypes,
+                  registrations: resolved.registrations,
+                }
+              : candidate;
+
+          updateSandboxNetwork((prev) => ({
+            ...prev,
+            routes: [...prev.routes, outbound],
+          }));
 
           if (sandboxChainLegs) {
             setSandboxPendingOrigin(dest);
@@ -1384,7 +1404,12 @@ export default function App() {
             setSandboxPendingOrigin(null);
           }
 
-          pushToast('success', `Added local route ${origin} → ${dest}.`);
+          pushToast(
+            'success',
+            resolved.source !== 'legacy'
+              ? `Added local route ${origin} → ${dest} (Fleet Auto: ${resolved.matchedAircraft.length} aircraft).`
+              : `Added local route ${origin} → ${dest}.`,
+          );
           return;
         }
         return;
@@ -1403,9 +1428,11 @@ export default function App() {
       sandboxColor,
       sandboxDefaultAircraft,
       sandboxDefaultRouteType,
+      sandboxDefaultRouteGroup,
       sandboxDefaultCargoHopping,
       sandboxPinOrigin,
       sandboxChainLegs,
+      fleetData.aircrafts,
       updateSandboxNetwork,
       pushToast,
     ],
@@ -1662,10 +1689,11 @@ export default function App() {
   const handlePublishSandbox = async (strategy: PublishStrategy) => {
     setPublishing(true);
     try {
-      const targetPayload =
+      const rawTarget =
         strategy === 'add-new-only'
           ? mergeNewItemsIntoLive(networkData, sandboxNetwork).merged
           : cloneNetworkData(sandboxNetwork);
+      const targetPayload = applyFleetAssignmentsToNetwork(rawTarget, fleetData.aircrafts).network;
 
       if (firebaseReady) {
         setSyncState('saving');
@@ -1804,7 +1832,10 @@ export default function App() {
     setStagingSaving(true);
     setPublishing(true);
     try {
-      const cleaned = sanitizeNetworkPayload(targetData);
+      const cleaned = applyFleetAssignmentsToNetwork(
+        sanitizeNetworkPayload(targetData),
+        fleetData.aircrafts,
+      ).network;
       let saved: StagingDocument;
 
       if (firebaseReady) {
@@ -1939,7 +1970,10 @@ export default function App() {
     if (!stagingDoc) return;
     setPublishing(true);
     try {
-      const targetPayload = cloneNetworkData(stagingDoc.data);
+      const targetPayload = applyFleetAssignmentsToNetwork(
+        cloneNetworkData(stagingDoc.data),
+        fleetData.aircrafts,
+      ).network;
       if (firebaseReady) {
         setSyncState('saving');
         setSyncText('Promoting');
@@ -2381,12 +2415,15 @@ export default function App() {
     pushToast('info', 'Loaded latest fleet from Firebase.');
   }, [latestRemoteFleet, fleetDoc, pushToast]);
 
-  const handlePublishFleet = async () => {
+  const handlePublishFleet = async (syncRoutes: boolean) => {
     setFleetPublishing(true);
     try {
       const cleaned = sanitizeFleetPayload(fleetDraft);
+      let savedFleetData = cleaned;
+
       if (firebaseReady) {
         const saved = await publishFleetState(cleaned, currentUser, fleetDraftFetchedAt);
+        savedFleetData = saved.data;
         setFleetDoc(saved);
         setFleetDraft(cloneFleetData(saved.data));
         setFleetDraftFetchedAt(saved.pilopsFetchedAt);
@@ -2394,10 +2431,6 @@ export default function App() {
         setFleetRedoStack([]);
         setFleetRemoteConflict(false);
         setFleetPermissionError(false);
-        pushToast(
-          'success',
-          `Published ${saved.data.aircrafts.length} aircraft to Firebase (fleetState/default).`,
-        );
       } else {
         const saved: FleetDocument = {
           data: cleaned,
@@ -2416,9 +2449,99 @@ export default function App() {
         } catch {
           // ignore
         }
+      }
+
+      if (syncRoutes) {
+        const syncPreview = applyFleetAssignmentsToNetwork(
+          workspaceBaselineData,
+          savedFleetData.aircrafts,
+        );
+
+        if (syncPreview.changedRoutesCount > 0) {
+          if (isStagingWorkspace && stagingDoc) {
+            const syncNote = 'Synced fleet assignments from Aircraft Editor';
+            if (firebaseReady) {
+              const savedStaging = await saveStagingState(syncPreview.network, currentUser, {
+                expectedRevision: stagingDoc.revision,
+                note: syncNote,
+                forceOverwrite: true,
+              });
+              setStagingDoc(savedStaging);
+              setStagingBaseRevision(savedStaging.revision);
+              setSandboxNetwork(cloneNetworkData(savedStaging.data));
+              setDraft(cloneNetworkData(savedStaging.data));
+            } else {
+              const nowIso = new Date().toISOString();
+              const email = currentUser?.email || 'Local Admin';
+              const nextRev = stagingDoc.revision + 1;
+              const nextStaging: StagingDocument = {
+                data: syncPreview.network,
+                revision: nextRev,
+                updatedAt: nowIso,
+                updatedBy: 'local',
+                updatedByEmail: email,
+                note: syncNote,
+                history: [
+                  {
+                    revision: nextRev,
+                    savedAt: nowIso,
+                    savedByEmail: email,
+                    note: syncNote,
+                    airportCount: syncPreview.network.airports.length,
+                    routeCount: syncPreview.network.routes.length,
+                  },
+                  ...(stagingDoc.history ?? []),
+                ].slice(0, 15),
+              };
+              setStagingDoc(nextStaging);
+              setStagingBaseRevision(nextStaging.revision);
+              setSandboxNetwork(cloneNetworkData(nextStaging.data));
+              setDraft(cloneNetworkData(nextStaging.data));
+              try {
+                localStorage.setItem(PREVIEW_STAGING_STORAGE_KEY, JSON.stringify(nextStaging));
+              } catch {
+                // ignore
+              }
+            }
+            pushToast(
+              'success',
+              `Published ${savedFleetData.aircrafts.length} aircraft and synced ${syncPreview.changedRoutesCount} Staging route(s) (${syncPreview.legacyCount} legacy untouched).`,
+            );
+          } else {
+            if (firebaseReady) {
+              setSyncState('saving');
+              setSyncText('Syncing');
+              await publishNetworkState(syncPreview.network, currentUser);
+              setSyncState('synced');
+              setSyncText('Live');
+            } else {
+              try {
+                localStorage.setItem(PREVIEW_STORAGE_KEY, JSON.stringify(syncPreview.network));
+              } catch {
+                // ignore
+              }
+            }
+            const published = cloneNetworkData(syncPreview.network);
+            setNetworkData(published);
+            setDraft(cloneNetworkData(published));
+            setSandboxNetwork(cloneNetworkData(published));
+            pushToast(
+              'success',
+              `Published ${savedFleetData.aircrafts.length} aircraft and synced ${syncPreview.changedRoutesCount} Live route(s) for DEAT Loader (${syncPreview.legacyCount} legacy untouched).`,
+            );
+          }
+        } else {
+          pushToast(
+            'success',
+            `Published ${savedFleetData.aircrafts.length} aircraft (${syncPreview.fleetManagedCount} matched route(s) already up to date).`,
+          );
+        }
+      } else {
         pushToast(
           'success',
-          `Saved ${cleaned.aircrafts.length} aircraft to local preview.`,
+          firebaseReady
+            ? `Published ${savedFleetData.aircrafts.length} aircraft to Firebase (fleetState/default).`
+            : `Saved ${savedFleetData.aircrafts.length} aircraft to local preview.`,
         );
       }
     } catch (err: unknown) {
@@ -2558,12 +2681,14 @@ export default function App() {
 
     setPublishing(true);
     try {
+      const targetPayload = applyFleetAssignmentsToNetwork(draft, fleetData.aircrafts).network;
       if (firebaseReady) {
         setSyncState('saving');
         setSyncText('Publishing');
-        await publishNetworkState(draft, currentUser);
-        const published = cloneNetworkData(draft);
+        await publishNetworkState(targetPayload, currentUser);
+        const published = cloneNetworkData(targetPayload);
         setNetworkData(published);
+        setDraft(cloneNetworkData(published));
         setSandboxNetwork(cloneNetworkData(published));
         setUndoStack([]);
         setRedoStack([]);
@@ -2575,8 +2700,9 @@ export default function App() {
         setEditorOpen(false);
         pushToast('success', 'Network changes published to Firebase.');
       } else {
-        const cleaned = cloneNetworkData(draft);
+        const cleaned = cloneNetworkData(targetPayload);
         setNetworkData(cleaned);
+        setDraft(cloneNetworkData(cleaned));
         setSandboxNetwork(cloneNetworkData(cleaned));
         setUndoStack([]);
         setRedoStack([]);
@@ -2818,7 +2944,9 @@ export default function App() {
           routeColor={sandboxColor}
           defaultAircraft={sandboxDefaultAircraft}
           defaultRouteType={sandboxDefaultRouteType}
+          defaultRouteGroup={sandboxDefaultRouteGroup}
           defaultCargoHopping={sandboxDefaultCargoHopping}
+          fleetAircraft={fleetData.aircrafts}
           pinOriginDraw={sandboxPinOrigin}
           chainLegsDraw={sandboxChainLegs}
           version={EDIT_MODE_VERSION}
@@ -2843,6 +2971,7 @@ export default function App() {
           onChangeColor={(col) => setSandboxColor(col)}
           onChangeDefaultAircraft={(ac) => setSandboxDefaultAircraft(ac)}
           onChangeDefaultRouteType={(rt) => setSandboxDefaultRouteType(rt)}
+          onChangeDefaultRouteGroup={(rg) => setSandboxDefaultRouteGroup(rg)}
           onToggleDefaultCargoHopping={() => setSandboxDefaultCargoHopping((v) => !v)}
           onTogglePinOriginDraw={() => {
             setSandboxPinOrigin((p) => {
@@ -2901,6 +3030,7 @@ export default function App() {
           selection={sandboxSelection}
           sandboxAirports={sandboxNetwork.airports}
           sandboxRoutes={sandboxNetwork.routes}
+          fleetAircraft={fleetData.aircrafts}
           liveCounts={liveAirportCounts}
           sandboxCounts={fullSandboxCounts}
           addedAirportIcaos={sandboxDiff.addedAirportIcaos}
@@ -3190,6 +3320,7 @@ export default function App() {
       <NetworkEditorModal
         open={editorOpen}
         workspace={adminWorkspace}
+        fleetAircraft={fleetData.aircrafts}
         stagingRevision={stagingDoc?.revision ?? null}
         stagingSaveNote={stagingSaveNote}
         lockedByOtherEmail={stagingLockedByOtherEmail}
@@ -3227,6 +3358,8 @@ export default function App() {
       {isAdminUnlocked && (
         <AircraftEditorModal
           open={fleetEditorOpen}
+          workspace={adminWorkspace}
+          workspaceRoutes={workspaceBaselineData.routes}
           firebaseReady={firebaseReady}
           adminEmail={currentUser?.email || null}
           draft={fleetDraft}

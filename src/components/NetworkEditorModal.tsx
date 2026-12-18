@@ -6,9 +6,11 @@ import {
   Lock,
   LogOut,
   MapPin,
+  Plane,
   Redo2,
   RotateCcw,
   Search,
+  Tags,
   Undo2,
   Upload,
   X,
@@ -18,6 +20,7 @@ import {
   Airport,
   CONTINENTS,
   DEFAULT_ROUTE_COLOR,
+  FleetAircraft,
   NetworkData,
   RouteSector,
   SANDBOX_COLOR_PRESETS,
@@ -31,6 +34,12 @@ import {
   parseRegistrationList,
   sanitizeNetworkPayload,
 } from '../utils/networkUtils';
+import {
+  applyFleetAssignmentsToNetwork,
+  collectKnownRouteGroups,
+  collectKnownRouteTypes,
+  resolveFleetForRoute,
+} from '../utils/fleetUtils';
 import { PickedCoordinates } from './NetworkMap';
 
 type AirportSortField = 'city' | 'code' | 'region' | 'role' | 'connections' | 'status';
@@ -38,6 +47,7 @@ type RouteSortField =
   | 'color'
   | 'origin'
   | 'dest'
+  | 'routeGroup'
   | 'aircraft'
   | 'registrations'
   | 'type'
@@ -47,6 +57,7 @@ type RouteSortField =
 interface NetworkEditorModalProps {
   open: boolean;
   workspace?: AdminWorkspace;
+  fleetAircraft?: FleetAircraft[];
   stagingRevision?: number | null;
   stagingSaveNote?: string;
   lockedByOtherEmail?: string | null;
@@ -80,6 +91,7 @@ interface NetworkEditorModalProps {
 export function NetworkEditorModal({
   open,
   workspace = 'live',
+  fleetAircraft = [],
   stagingRevision = null,
   stagingSaveNote = '',
   lockedByOtherEmail = null,
@@ -137,6 +149,7 @@ export function NetworkEditorModal({
   const [rtAircraft, setRtAircraft] = useState('A320neo');
   const [rtRegistrations, setRtRegistrations] = useState('');
   const [rtType, setRtType] = useState('Scheduled');
+  const [rtRouteGroup, setRtRouteGroup] = useState('');
   const [rtActive, setRtActive] = useState<'true' | 'false'>('true');
   const [rtCargoHopping, setRtCargoHopping] = useState(false);
   const [rtColor, setRtColor] = useState(DEFAULT_ROUTE_COLOR);
@@ -144,10 +157,24 @@ export function NetworkEditorModal({
 
   // Route table state
   const [rtSearch, setRtSearch] = useState('');
+  const [rtGroupFilter, setRtGroupFilter] = useState<string>('all');
   const [rtSortField, setRtSortField] = useState<RouteSortField | null>('origin');
   const [rtSortDir, setRtSortDir] = useState<'asc' | 'desc'>('asc');
+  const [selectedRouteIndices, setSelectedRouteIndices] = useState<Set<number>>(new Set());
+  const [bulkGroupInput, setBulkGroupInput] = useState('');
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setSelectedRouteIndices((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set<number>();
+      prev.forEach((idx) => {
+        if (idx >= 0 && idx < draft.routes.length) next.add(idx);
+      });
+      return next.size === prev.size ? prev : next;
+    });
+  }, [draft.routes.length]);
 
   // Populate coordinates picked from the map
   useEffect(() => {
@@ -273,11 +300,67 @@ export function NetworkEditorModal({
     return list;
   }, [draft.airports, activeConnectionCounts, apSearch, apSortField, apSortDir]);
 
+  const knownRouteGroups = useMemo(
+    () => collectKnownRouteGroups(draft.routes, fleetAircraft),
+    [draft.routes, fleetAircraft],
+  );
+
+  const knownRouteTypes = useMemo(
+    () => collectKnownRouteTypes(draft.routes, fleetAircraft),
+    [draft.routes, fleetAircraft],
+  );
+
+  const fleetSyncStats = useMemo(
+    () => applyFleetAssignmentsToNetwork(draft, fleetAircraft),
+    [draft, fleetAircraft],
+  );
+
+  const formFleetResolution = useMemo(() => {
+    const previewRoute: RouteSector = {
+      origin: rtOrigin || 'XXXX',
+      dest: rtDest || 'YYYY',
+      aircraftTypes: parseAircraftList(rtAircraft),
+      registrations: parseRegistrationList(rtRegistrations),
+      type: rtType.trim() || 'Scheduled',
+      routeGroup: rtRouteGroup.trim() || undefined,
+      remarks: rtRemarks,
+      active: rtActive === 'true',
+      cargoHopping: rtCargoHopping,
+      color: rtColor,
+    };
+    return resolveFleetForRoute(previewRoute, fleetAircraft);
+  }, [
+    rtOrigin,
+    rtDest,
+    rtAircraft,
+    rtRegistrations,
+    rtType,
+    rtRouteGroup,
+    rtRemarks,
+    rtActive,
+    rtCargoHopping,
+    rtColor,
+    fleetAircraft,
+  ]);
+
   const filteredSortedRoutes = useMemo(() => {
     const q = rtSearch.trim().toLowerCase();
-    const indexed = draft.routes.map((r, origIdx) => ({ r, origIdx }));
+    const indexed = draft.routes.map((r, origIdx) => ({
+      r,
+      origIdx,
+      resolution: resolveFleetForRoute(r, fleetAircraft),
+    }));
+
+    const byGroup = indexed.filter(({ r, resolution }) => {
+      if (rtGroupFilter === 'all') return true;
+      if (rtGroupFilter === '__fleet__') return resolution.source !== 'legacy';
+      if (rtGroupFilter === '__legacy__') return resolution.source === 'legacy';
+      if (rtGroupFilter === '__nogroup__') return !r.routeGroup;
+      return r.routeGroup === rtGroupFilter;
+    });
+
     const filtered = q
-      ? indexed.filter(({ r }) => {
+      ? byGroup.filter(({ r, resolution }) => {
           const o = airportMap.get(r.origin);
           const d = airportMap.get(r.dest);
           const haystack = [
@@ -285,9 +368,11 @@ export function NetworkEditorModal({
             r.dest,
             o ? formatCityName(o.city) : '',
             d ? formatCityName(d.city) : '',
-            r.aircraftTypes.join(' '),
-            (r.registrations ?? []).join(' '),
+            r.routeGroup || '',
+            resolution.aircraftTypes.join(' '),
+            resolution.registrations.join(' '),
             r.type,
+            resolution.source === 'legacy' ? 'legacy' : 'fleet auto',
             r.active === false ? 'inactive' : 'active',
             r.remarks,
           ]
@@ -295,7 +380,7 @@ export function NetworkEditorModal({
             .toLowerCase();
           return haystack.includes(q);
         })
-      : indexed;
+      : byGroup;
 
     if (rtSortField) {
       const dir = rtSortDir === 'desc' ? -1 : 1;
@@ -315,12 +400,15 @@ export function NetworkEditorModal({
           const bd = airportMap.get(b.r.dest);
           av = `${ad ? formatCityName(ad.city) : ''} ${a.r.dest}`.toLowerCase();
           bv = `${bd ? formatCityName(bd.city) : ''} ${b.r.dest}`.toLowerCase();
+        } else if (rtSortField === 'routeGroup') {
+          av = (a.r.routeGroup || '').toLowerCase();
+          bv = (b.r.routeGroup || '').toLowerCase();
         } else if (rtSortField === 'aircraft') {
-          av = a.r.aircraftTypes.join(', ').toLowerCase();
-          bv = b.r.aircraftTypes.join(', ').toLowerCase();
+          av = a.resolution.aircraftTypes.join(', ').toLowerCase();
+          bv = b.resolution.aircraftTypes.join(', ').toLowerCase();
         } else if (rtSortField === 'registrations') {
-          av = (a.r.registrations ?? []).join(', ').toLowerCase();
-          bv = (b.r.registrations ?? []).join(', ').toLowerCase();
+          av = a.resolution.registrations.join(', ').toLowerCase();
+          bv = b.resolution.registrations.join(', ').toLowerCase();
         } else if (rtSortField === 'type') {
           av = a.r.type.toLowerCase();
           bv = b.r.type.toLowerCase();
@@ -336,7 +424,7 @@ export function NetworkEditorModal({
     }
 
     return filtered;
-  }, [draft.routes, airportMap, rtSearch, rtSortField, rtSortDir]);
+  }, [draft.routes, fleetAircraft, airportMap, rtSearch, rtGroupFilter, rtSortField, rtSortDir]);
 
   if (!open) return null;
 
@@ -358,6 +446,7 @@ export function NetworkEditorModal({
     setRtAircraft('A320neo');
     setRtRegistrations('');
     setRtType('Scheduled');
+    setRtRouteGroup('');
     setRtActive('true');
     setRtCargoHopping(false);
     setRtColor(DEFAULT_ROUTE_COLOR);
@@ -468,22 +557,36 @@ export function NetworkEditorModal({
       return;
     }
 
-    const aircraftTypes = parseAircraftList(rtAircraft);
-    if (!aircraftTypes.length) {
-      setFormError('Specify at least one aircraft type.');
-      return;
-    }
+    const trimmedType = rtType.trim().slice(0, 40) || 'Scheduled';
+    const trimmedGroup = rtRouteGroup.trim().slice(0, 48);
+    const manualAircraft = parseAircraftList(rtAircraft);
+    const manualRegistrations = parseRegistrationList(rtRegistrations);
 
-    const entry: RouteSector = {
+    const candidate: RouteSector = {
       origin: rtOrigin,
       dest: rtDest,
-      aircraftTypes,
-      registrations: parseRegistrationList(rtRegistrations),
-      type: rtType.trim().slice(0, 40) || 'Scheduled',
+      aircraftTypes: manualAircraft,
+      registrations: manualRegistrations,
+      type: trimmedType,
+      ...(trimmedGroup ? { routeGroup: trimmedGroup } : {}),
       remarks: rtRemarks.trim().slice(0, 300),
       color: isValidHexColor(rtColor) ? rtColor : DEFAULT_ROUTE_COLOR,
       active: rtActive === 'true',
       cargoHopping: rtCargoHopping,
+    };
+
+    const resolved = resolveFleetForRoute(candidate, fleetAircraft);
+    if (resolved.source === 'legacy' && !manualAircraft.length) {
+      setFormError(
+        'No fleet aircraft match this Route Group / Type yet — specify at least one legacy aircraft type.',
+      );
+      return;
+    }
+
+    const entry: RouteSector = {
+      ...candidate,
+      aircraftTypes: resolved.source === 'legacy' ? manualAircraft : resolved.aircraftTypes,
+      registrations: resolved.source === 'legacy' ? manualRegistrations : resolved.registrations,
     };
 
     onUpdateDraft((prev) => {
@@ -537,6 +640,7 @@ export function NetworkEditorModal({
     setRtAircraft(r.aircraftTypes.join(', '));
     setRtRegistrations((r.registrations ?? []).join(', '));
     setRtType(r.type || 'Scheduled');
+    setRtRouteGroup(r.routeGroup || '');
     setRtActive(r.active === false ? 'false' : 'true');
     setRtCargoHopping(Boolean(r.cargoHopping));
     setRtColor(r.color || DEFAULT_ROUTE_COLOR);
@@ -549,9 +653,72 @@ export function NetworkEditorModal({
       ...prev,
       routes: prev.routes.filter((_, i) => i !== origIdx),
     }));
+    setSelectedRouteIndices(new Set());
     if (editingRouteIdx === origIdx) resetRouteForm();
     else if (editingRouteIdx !== null && editingRouteIdx > origIdx) {
       setEditingRouteIdx(editingRouteIdx - 1);
+    }
+  };
+
+  const toggleSelectRoute = (origIdx: number) => {
+    setSelectedRouteIndices((prev) => {
+      const next = new Set(prev);
+      if (next.has(origIdx)) next.delete(origIdx);
+      else next.add(origIdx);
+      return next;
+    });
+  };
+
+  const allVisibleSelected =
+    filteredSortedRoutes.length > 0 &&
+    filteredSortedRoutes.every(({ origIdx }) => selectedRouteIndices.has(origIdx));
+
+  const toggleSelectAllVisibleRoutes = () => {
+    setSelectedRouteIndices((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        filteredSortedRoutes.forEach(({ origIdx }) => next.delete(origIdx));
+      } else {
+        filteredSortedRoutes.forEach(({ origIdx }) => next.add(origIdx));
+      }
+      return next;
+    });
+  };
+
+  const handleBulkSetRouteGroup = (rawGroup: string | null) => {
+    if (selectedRouteIndices.size === 0) return;
+    const trimmed = rawGroup ? rawGroup.trim().slice(0, 48) : '';
+    const count = selectedRouteIndices.size;
+
+    onUpdateDraft((prev) => ({
+      ...prev,
+      routes: prev.routes.map((r, idx) => {
+        if (!selectedRouteIndices.has(idx)) return r;
+        const updated: RouteSector = { ...r };
+        if (trimmed) updated.routeGroup = trimmed;
+        else delete updated.routeGroup;
+
+        const resolved = resolveFleetForRoute(updated, fleetAircraft);
+        if (resolved.source !== 'legacy') {
+          return {
+            ...updated,
+            aircraftTypes: resolved.aircraftTypes,
+            registrations: resolved.registrations,
+          };
+        }
+        return updated;
+      }),
+    }));
+
+    if (editingRouteIdx !== null && selectedRouteIndices.has(editingRouteIdx)) {
+      setRtRouteGroup(trimmed);
+    }
+    setSelectedRouteIndices(new Set());
+    if (trimmed) {
+      setBulkGroupInput('');
+      onNotify('success', `Assigned ${count} route${count === 1 ? '' : 's'} to group "${trimmed}".`);
+    } else {
+      onNotify('info', `Cleared Route Group from ${count} route${count === 1 ? '' : 's'}.`);
     }
   };
 
@@ -1199,13 +1366,29 @@ export function NetworkEditorModal({
                 activeTab === 'routes' ? 'flex' : 'hidden xl:flex'
               } flex-col min-h-0 rounded border border-[var(--border)] bg-[var(--surface)] p-3 gap-2.5 overflow-hidden`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-[var(--ink-secondary)]">
-                  Flight Routes{' '}
-                  <span className="tabular-nums text-[var(--ink-muted)]">
-                    ({draft.routes.length})
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-[var(--ink-secondary)]">
+                    Flight Routes{' '}
+                    <span className="tabular-nums text-[var(--ink-muted)]">
+                      ({draft.routes.length})
+                    </span>
+                  </h3>
+                  <span
+                    className="rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums"
+                    title="Routes automatically populated from Aircraft Editor assignments"
+                  >
+                    Fleet Auto: {fleetSyncStats.fleetManagedCount}
                   </span>
-                </h3>
+                  {fleetSyncStats.legacyCount > 0 && (
+                    <span
+                      className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-400 tabular-nums"
+                      title="Routes still using manual aircraft/registration values until matched by a Fleet assignment"
+                    >
+                      Legacy: {fleetSyncStats.legacyCount}
+                    </span>
+                  )}
+                </div>
                 {editingRouteIdx !== null && (
                   <button
                     type="button"
@@ -1216,6 +1399,17 @@ export function NetworkEditorModal({
                   </button>
                 )}
               </div>
+
+              <datalist id="ed-rt-groups-list">
+                {knownRouteGroups.map((group) => (
+                  <option key={group} value={group} />
+                ))}
+              </datalist>
+              <datalist id="ed-rt-types-list">
+                {knownRouteTypes.map((type) => (
+                  <option key={type} value={type} />
+                ))}
+              </datalist>
 
               <form
                 onSubmit={handleSaveRoute}
@@ -1273,58 +1467,155 @@ export function NetworkEditorModal({
                   </select>
                 </div>
 
-                <div className="col-span-2 space-y-1">
-                  <label
-                    htmlFor="ed-rt-aircraft"
-                    className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]"
-                  >
-                    Aircraft (comma-separated)
-                  </label>
-                  <input
-                    id="ed-rt-aircraft"
-                    type="text"
-                    required
-                    value={rtAircraft}
-                    onChange={(e) => setRtAircraft(e.target.value)}
-                    placeholder="e.g. A320neo, B787-9"
-                    className="h-9 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--ink)] focus:border-[#EE1C25]"
-                  />
-                </div>
-
-                <div className="col-span-2 space-y-1">
-                  <label
-                    htmlFor="ed-rt-registrations"
-                    className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]"
-                  >
-                    Registration (comma-separated)
-                  </label>
-                  <input
-                    id="ed-rt-registrations"
-                    type="text"
-                    value={rtRegistrations}
-                    onChange={(e) => setRtRegistrations(e.target.value)}
-                    placeholder="e.g. D-AALN, OE-LBA"
-                    className="h-9 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--ink)] focus:border-[#EE1C25]"
-                  />
-                </div>
-
-                <div className="space-y-1">
+                <div className="col-span-1 sm:col-span-2 space-y-1">
                   <label
                     htmlFor="ed-rt-type"
                     className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]"
                   >
-                    Type
+                    Type (Public)
                   </label>
                   <input
                     id="ed-rt-type"
                     type="text"
                     required
+                    list="ed-rt-types-list"
                     value={rtType}
                     onChange={(e) => setRtType(e.target.value)}
-                    placeholder="Scheduled"
+                    placeholder="Scheduled, Cargo, Charter..."
                     className="h-9 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-xs text-[var(--ink)] focus:border-[#EE1C25]"
                   />
                 </div>
+
+                <div className="col-span-1 sm:col-span-2 space-y-1">
+                  <label
+                    htmlFor="ed-rt-group"
+                    className="flex items-center justify-between font-mono text-[10px] font-semibold uppercase text-violet-700 dark:text-violet-400"
+                  >
+                    <span>Route Group (Internal)</span>
+                    <span className="font-normal text-[9.5px] text-[var(--ink-muted)]">
+                      Overrides Type
+                    </span>
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="ed-rt-group"
+                      type="text"
+                      list="ed-rt-groups-list"
+                      value={rtRouteGroup}
+                      onChange={(e) => setRtRouteGroup(e.target.value)}
+                      placeholder="Optional, e.g. EU-Short-Haul, Cargo-Heavy"
+                      className="h-9 w-full rounded border border-violet-500/45 bg-[var(--surface)] px-2.5 pr-7 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-violet-600"
+                    />
+                    {rtRouteGroup && (
+                      <button
+                        type="button"
+                        onClick={() => setRtRouteGroup('')}
+                        aria-label="Clear Route Group"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live Fleet Assignment Resolution Preview */}
+                {formFleetResolution.source !== 'legacy' ? (
+                  <div
+                    className={`col-span-2 sm:col-span-4 rounded border px-2.5 py-2 space-y-1 ${
+                      formFleetResolution.source === 'group'
+                        ? 'border-violet-500/35 bg-violet-500/8'
+                        : 'border-emerald-500/35 bg-emerald-500/8'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span
+                        className={`inline-flex items-center gap-1.5 font-mono text-[10.5px] font-bold uppercase ${
+                          formFleetResolution.source === 'group'
+                            ? 'text-violet-700 dark:text-violet-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }`}
+                      >
+                        <Plane className="h-3 w-3" />
+                        <span>
+                          Fleet Auto ·{' '}
+                          {formFleetResolution.source === 'group'
+                            ? `Group "${rtRouteGroup.trim()}"`
+                            : `Type "${rtType.trim() || 'Scheduled'}"`}
+                        </span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[var(--ink-muted)] tabular-nums">
+                        {formFleetResolution.matchedAircraft.length} aircraft · synced for DEAT Loader
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px]">
+                      <div className="truncate" title={formFleetResolution.aircraftTypes.join(', ')}>
+                        <span className="font-mono text-[10px] uppercase text-[var(--ink-muted)] mr-1.5">
+                          Types:
+                        </span>
+                        <span className="font-mono text-[var(--ink)]">
+                          {formFleetResolution.aircraftTypes.join(', ')}
+                        </span>
+                      </div>
+                      <div className="truncate" title={formFleetResolution.registrations.join(', ')}>
+                        <span className="font-mono text-[10px] uppercase text-[var(--ink-muted)] mr-1.5">
+                          Regs:
+                        </span>
+                        <span className="font-mono text-[var(--ink)]">
+                          {formFleetResolution.registrations.join(', ')}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="col-span-2 sm:col-span-4 flex items-center justify-between gap-2 rounded border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 font-mono text-[10.5px] text-amber-800 dark:text-amber-300">
+                      <span>
+                        {formFleetResolution.unmatchedGroup
+                          ? `Legacy Fallback · No aircraft assigned to group "${formFleetResolution.unmatchedGroup}" yet.`
+                          : `Legacy Fallback · No fleet aircraft assigned to "${rtType.trim() || 'Scheduled'}" yet.`}
+                      </span>
+                      <span className="hidden sm:inline text-[10px] text-[var(--ink-muted)]">
+                        Assign in Aircraft Editor to automate
+                      </span>
+                    </div>
+
+                    <div className="col-span-2 space-y-1">
+                      <label
+                        htmlFor="ed-rt-aircraft"
+                        className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]"
+                      >
+                        Legacy Aircraft (comma-separated)
+                      </label>
+                      <input
+                        id="ed-rt-aircraft"
+                        type="text"
+                        required
+                        value={rtAircraft}
+                        onChange={(e) => setRtAircraft(e.target.value)}
+                        placeholder="e.g. Airbus A320neo, Douglas MD-11"
+                        className="h-9 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--ink)] focus:border-[#EE1C25]"
+                      />
+                    </div>
+
+                    <div className="col-span-2 space-y-1">
+                      <label
+                        htmlFor="ed-rt-registrations"
+                        className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]"
+                      >
+                        Legacy Registration (comma-separated)
+                      </label>
+                      <input
+                        id="ed-rt-registrations"
+                        type="text"
+                        value={rtRegistrations}
+                        onChange={(e) => setRtRegistrations(e.target.value)}
+                        placeholder="e.g. NFUHZD, N9V4V1"
+                        className="h-9 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--ink)] focus:border-[#EE1C25]"
+                      />
+                    </div>
+                  </>
+                )}
 
                 <div className="space-y-1">
                   <label
@@ -1401,7 +1692,16 @@ export function NetworkEditorModal({
                   </button>
                 </div>
 
-                <div className="col-span-2 sm:col-span-3 space-y-1">
+                <div className="flex items-end">
+                  <button
+                    type="submit"
+                    className="h-9 w-full rounded bg-[#EE1C25] px-3 font-mono text-[11px] font-semibold text-white hover:bg-[#cc121a] whitespace-nowrap"
+                  >
+                    {editingRouteIdx !== null ? 'Update Route' : 'Add Route'}
+                  </button>
+                </div>
+
+                <div className="col-span-2 sm:col-span-4 space-y-1">
                   <label
                     htmlFor="ed-rt-remarks"
                     className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]"
@@ -1417,53 +1717,118 @@ export function NetworkEditorModal({
                     className="h-9 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-xs text-[var(--ink)] focus:border-[#EE1C25]"
                   />
                 </div>
-
-                <div className="col-span-2 sm:col-span-1 flex items-end">
-                  <button
-                    type="submit"
-                    className="h-9 w-full rounded bg-[#EE1C25] px-3 font-mono text-[11px] font-semibold text-white hover:bg-[#cc121a] whitespace-nowrap"
-                  >
-                    {editingRouteIdx !== null ? 'Update Route' : 'Add Route'}
-                  </button>
-                </div>
               </form>
 
-              {/* Route Table Search */}
-              <div className="relative shrink-0">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ink-muted)]" />
-                <input
-                  type="text"
-                  value={rtSearch}
-                  onChange={(e) => setRtSearch(e.target.value)}
-                  placeholder="Filter routes by origin, destination, aircraft, registration, type, or remarks..."
-                  className="h-8 w-full rounded border border-[var(--border)] bg-[var(--surface-alt)] pl-8 pr-3 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-[#EE1C25] focus:bg-[var(--surface)]"
-                />
+              {/* Route Table Search + Group Filter */}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                  <input
+                    type="text"
+                    value={rtSearch}
+                    onChange={(e) => setRtSearch(e.target.value)}
+                    placeholder="Filter routes by origin, dest, group, aircraft, reg, type..."
+                    className="h-8 w-full rounded border border-[var(--border)] bg-[var(--surface-alt)] pl-8 pr-3 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-[#EE1C25] focus:bg-[var(--surface)]"
+                  />
+                </div>
+                <select
+                  value={rtGroupFilter}
+                  onChange={(e) => setRtGroupFilter(e.target.value)}
+                  aria-label="Filter routes by group or fleet status"
+                  className="h-8 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-2 font-mono text-[11px] text-[var(--ink)] focus:border-violet-600 focus:bg-[var(--surface)]"
+                >
+                  <option value="all">All routes ({draft.routes.length})</option>
+                  <option value="__fleet__">Fleet Auto ({fleetSyncStats.fleetManagedCount})</option>
+                  <option value="__legacy__">Legacy Only ({fleetSyncStats.legacyCount})</option>
+                  <option value="__nogroup__">No Route Group</option>
+                  {knownRouteGroups.map((g) => (
+                    <option key={g} value={g}>
+                      Group: {g}
+                    </option>
+                  ))}
+                </select>
               </div>
+
+              {/* Bulk Route Group Assignment Toolbar */}
+              {selectedRouteIndices.size > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-violet-500/40 bg-violet-500/10 px-2.5 py-2 shrink-0">
+                  <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold text-violet-700 dark:text-violet-300">
+                    <Tags className="h-3.5 w-3.5" />
+                    <span>
+                      {selectedRouteIndices.size} route{selectedRouteIndices.size === 1 ? '' : 's'} selected
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      type="text"
+                      list="ed-rt-groups-list"
+                      value={bulkGroupInput}
+                      onChange={(e) => setBulkGroupInput(e.target.value)}
+                      placeholder="Set Route Group..."
+                      className="h-7 w-40 rounded border border-violet-500/40 bg-[var(--surface)] px-2 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-violet-600"
+                    />
+                    <button
+                      type="button"
+                      disabled={!bulkGroupInput.trim()}
+                      onClick={() => handleBulkSetRouteGroup(bulkGroupInput)}
+                      className="h-7 rounded bg-violet-600 px-2.5 font-mono text-[10.5px] font-semibold text-white hover:bg-violet-700 disabled:opacity-45"
+                    >
+                      Apply Group
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleBulkSetRouteGroup(null)}
+                      className="h-7 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[10.5px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+                    >
+                      Clear Group
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedRouteIndices(new Set())}
+                      className="h-7 rounded px-1.5 font-mono text-[10.5px] text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Route Table */}
               <div className="flex-1 min-h-[160px] overflow-y-auto overflow-x-auto rounded border border-[var(--border)]">
-                <table className="w-full min-w-[820px] table-fixed border-collapse text-xs">
+                <table className="w-full min-w-[920px] table-fixed border-collapse text-xs">
                   <colgroup>
-                    <col className="w-[26px]" />
-                    <col className="w-[16%]" />
-                    <col className="w-[16%]" />
-                    <col className="w-[13%]" />
-                    <col className="w-[13%]" />
+                    <col className="w-[28px]" />
+                    <col className="w-[24px]" />
+                    <col className="w-[14%]" />
+                    <col className="w-[14%]" />
+                    <col className="w-[11%]" />
+                    <col className="w-[14%]" />
+                    <col className="w-[11%]" />
+                    <col className="w-[70px]" />
                     <col className="w-[74px]" />
-                    <col className="w-[78px]" />
-                    <col className="w-[66px]" />
+                    <col className="w-[62px]" />
                     <col />
-                    <col className="w-[56px]" />
+                    <col className="w-[54px]" />
                   </colgroup>
                   <thead className="sticky top-0 z-10 bg-[var(--surface-alt)]">
                     <tr className="border-b border-[var(--border)]">
+                      <th className="px-1.5 py-2 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleSelected}
+                          onChange={toggleSelectAllVisibleRoutes}
+                          aria-label="Select all visible routes"
+                          className="h-3.5 w-3.5 cursor-pointer accent-violet-600"
+                        />
+                      </th>
                       {(
                         [
                           ['color', ''],
                           ['origin', 'Origin'],
                           ['dest', 'Destination'],
+                          ['routeGroup', 'Group'],
                           ['aircraft', 'Aircraft'],
-                          ['registrations', 'Registration'],
+                          ['registrations', 'Regs'],
                           ['type', 'Type'],
                           ['cargoHopping', 'Cargo Hop'],
                           ['status', 'Status'],
@@ -1479,9 +1844,11 @@ export function NetworkEditorModal({
                             title={
                               field === 'color'
                                 ? 'Sort by route color'
-                                : field === 'cargoHopping'
-                                  ? 'Sort by Cargo Hopping'
-                                  : undefined
+                                : field === 'routeGroup'
+                                  ? 'Sort by internal Route Group'
+                                  : field === 'cargoHopping'
+                                    ? 'Sort by Cargo Hopping'
+                                    : undefined
                             }
                             className={`inline-flex items-center gap-0.5 font-mono text-[10px] font-bold uppercase tracking-wide ${
                               rtSortField === field
@@ -1510,7 +1877,7 @@ export function NetworkEditorModal({
                     {filteredSortedRoutes.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={10}
+                          colSpan={12}
                           className="px-3 py-6 text-center text-xs text-[var(--ink-muted)]"
                         >
                           {draft.routes.length === 0
@@ -1519,22 +1886,23 @@ export function NetworkEditorModal({
                         </td>
                       </tr>
                     ) : (
-                      filteredSortedRoutes.map(({ r, origIdx }) => {
+                      filteredSortedRoutes.map(({ r, origIdx, resolution }) => {
                         const o = airportMap.get(r.origin);
                         const d = airportMap.get(r.dest);
                         const isEditing = editingRouteIdx === origIdx;
+                        const isSelected = selectedRouteIndices.has(origIdx);
                         const originCity = o ? formatCityName(o.city) : r.origin;
                         const destCity = d ? formatCityName(d.city) : r.dest;
-                        const aircraftFull = r.aircraftTypes.join(', ');
+                        const aircraftFull = resolution.aircraftTypes.join(', ');
                         const aircraftSummary =
-                          r.aircraftTypes.length > 2
-                            ? `${r.aircraftTypes.slice(0, 2).join(', ')}...`
+                          resolution.aircraftTypes.length > 1
+                            ? `${resolution.aircraftTypes[0]} +${resolution.aircraftTypes.length - 1}`
                             : aircraftFull;
-                        const regList = r.registrations ?? [];
+                        const regList = resolution.registrations;
                         const regFull = regList.join(', ');
                         const regSummary =
                           regList.length > 2
-                            ? `${regList.slice(0, 2).join(', ')}...`
+                            ? `${regList.slice(0, 2).join(', ')} +${regList.length - 2}`
                             : regFull;
                         return (
                           <tr
@@ -1543,9 +1911,23 @@ export function NetworkEditorModal({
                             className={`cursor-pointer transition-colors ${
                               isEditing
                                 ? 'bg-red-500/8 dark:bg-red-500/15'
-                                : 'hover:bg-[var(--surface-alt)]'
+                                : isSelected
+                                  ? 'bg-violet-500/8 dark:bg-violet-500/15'
+                                  : 'hover:bg-[var(--surface-alt)]'
                             }`}
                           >
+                            <td
+                              className="px-1.5 py-1.5 text-center"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isSelected}
+                                onChange={() => toggleSelectRoute(origIdx)}
+                                aria-label={`Select route ${r.origin} to ${r.dest}`}
+                                className="h-3.5 w-3.5 cursor-pointer accent-violet-600"
+                              />
+                            </td>
                             <td className="px-1 py-1.5 text-center whitespace-nowrap">
                               <span
                                 className="inline-block h-2.5 w-2.5 rounded-full align-middle"
@@ -1579,10 +1961,47 @@ export function NetworkEditorModal({
                               </span>
                             </td>
                             <td
-                              className="px-1.5 py-1.5 font-mono text-[10.5px] text-[var(--ink-secondary)] whitespace-nowrap truncate"
-                              title={aircraftFull}
+                              className="px-1.5 py-1.5 truncate whitespace-nowrap"
+                              title={r.routeGroup || 'No Route Group (uses Type)'}
                             >
-                              {aircraftSummary}
+                              {r.routeGroup ? (
+                                <span
+                                  className={`inline-block max-w-full truncate rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                                    resolution.source === 'group'
+                                      ? 'border-violet-500/40 bg-violet-500/12 text-violet-700 dark:text-violet-300'
+                                      : 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                  }`}
+                                >
+                                  {r.routeGroup}
+                                </span>
+                              ) : (
+                                <span className="font-mono text-[10px] text-[var(--ink-muted)]">
+                                  —
+                                </span>
+                              )}
+                            </td>
+                            <td
+                              className="px-1.5 py-1.5 font-mono text-[10.5px] text-[var(--ink-secondary)] whitespace-nowrap truncate"
+                              title={`${
+                                resolution.source === 'group'
+                                  ? `Fleet Auto (Group: ${r.routeGroup})`
+                                  : resolution.source === 'type'
+                                    ? `Fleet Auto (Type: ${r.type})`
+                                    : 'Legacy Manual'
+                              }: ${aircraftFull}`}
+                            >
+                              <span
+                                className={`mr-1 inline-block rounded px-1 py-0.5 text-[9px] font-bold uppercase align-middle ${
+                                  resolution.source === 'group'
+                                    ? 'bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                                    : resolution.source === 'type'
+                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                                      : 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
+                                }`}
+                              >
+                                {resolution.source === 'legacy' ? 'LEG' : 'AUTO'}
+                              </span>
+                              <span>{aircraftSummary}</span>
                             </td>
                             <td
                               className="px-1.5 py-1.5 font-mono text-[10.5px] text-[var(--ink-secondary)] whitespace-nowrap truncate"

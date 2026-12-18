@@ -1,6 +1,13 @@
-import { FleetAircraft, FleetAircraftLiveState, FleetData } from '../types/network';
+import {
+  FleetAircraft,
+  FleetAircraftLiveState,
+  FleetData,
+  NetworkData,
+  RouteSector,
+} from '../types/network';
 
 const MAX_FLEET_AIRCRAFT = 500;
+const MAX_ASSIGNMENTS_PER_AIRCRAFT = 50;
 
 function toNonNegativeNumber(value: unknown, fallback = 0): number {
   const n = typeof value === 'number' ? value : Number(value);
@@ -14,6 +21,23 @@ export function normalizeRegistration(raw: string): string {
 
 export function normalizeIcaoField(raw: string): string {
   return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+}
+
+export function sanitizeAssignmentList(raw: unknown, maxLen = 48): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (out.length >= MAX_ASSIGNMENTS_PER_AIRCRAFT) break;
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().slice(0, maxLen);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
 }
 
 function extractRawAircraftList(raw: unknown): unknown[] {
@@ -59,12 +83,17 @@ export function sanitizeFleetAircraft(raw: unknown): FleetAircraft | null {
       ? obj.category.trim().toUpperCase().slice(0, 40)
       : 'AIRLINERS';
 
+  const assignedRouteTypes = sanitizeAssignmentList(obj.assignedRouteTypes, 40);
+  const assignedRouteGroups = sanitizeAssignmentList(obj.assignedRouteGroups, 48);
+
   return {
     id,
     registration,
     aircraftType,
     simbriefAirframe,
     category,
+    assignedRouteTypes,
+    assignedRouteGroups,
   };
 }
 
@@ -183,11 +212,37 @@ export function sanitizeFleetLivePayload(raw: unknown): FleetAircraftLiveState[]
 
 export function cloneFleetData(data: FleetData): FleetData {
   return {
-    aircrafts: data.aircrafts.map((a) => ({ ...a })),
+    aircrafts: data.aircrafts.map((a) => ({
+      ...a,
+      assignedRouteTypes: [...(a.assignedRouteTypes ?? [])],
+      assignedRouteGroups: [...(a.assignedRouteGroups ?? [])],
+    })),
   };
 }
 
+function areStringListsEqual(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  const sa = [...a].sort();
+  const sb = [...b].sort();
+  for (let i = 0; i < sa.length; i += 1) {
+    if (sa[i] !== sb[i]) return false;
+  }
+  return true;
+}
+
 export function areFleetAircraftEqual(a: FleetAircraft, b: FleetAircraft): boolean {
+  return (
+    a.id === b.id &&
+    a.registration === b.registration &&
+    a.aircraftType === b.aircraftType &&
+    a.simbriefAirframe === b.simbriefAirframe &&
+    a.category === b.category &&
+    areStringListsEqual(a.assignedRouteTypes ?? [], b.assignedRouteTypes ?? []) &&
+    areStringListsEqual(a.assignedRouteGroups ?? [], b.assignedRouteGroups ?? [])
+  );
+}
+
+function arePilopsFixedFieldsEqual(a: FleetAircraft, b: FleetAircraft): boolean {
   return (
     a.id === b.id &&
     a.registration === b.registration &&
@@ -251,14 +306,27 @@ export interface FleetRosterImportDiff {
   replaceMerged: FleetData;
 }
 
+/**
+ * Compares an incoming Pilops/JSON roster against the current Firebase roster.
+ * Always preserves existing admin-assigned Route Types & Route Groups on matched aircraft!
+ */
 export function diffFleetRosterImport(
   current: FleetAircraft[],
   incoming: FleetAircraft[],
 ): FleetRosterImportDiff {
   const newAircraft: FleetAircraft[] = [];
   const matchedCurrentIndices = new Set<number>();
-  const mergeAllNext = current.map((a) => ({ ...a }));
-  const addNewOnlyNext = current.map((a) => ({ ...a }));
+  const mergeAllNext = current.map((a) => ({
+    ...a,
+    assignedRouteTypes: [...(a.assignedRouteTypes ?? [])],
+    assignedRouteGroups: [...(a.assignedRouteGroups ?? [])],
+  }));
+  const addNewOnlyNext = current.map((a) => ({
+    ...a,
+    assignedRouteTypes: [...(a.assignedRouteTypes ?? [])],
+    assignedRouteGroups: [...(a.assignedRouteGroups ?? [])],
+  }));
+  const replaceNext: FleetAircraft[] = [];
 
   let updatedFixedCount = 0;
   let unchangedCount = 0;
@@ -267,19 +335,43 @@ export function diffFleetRosterImport(
     const idx = current.findIndex((existing) => matchesAircraftIdentity(existing, item));
     if (idx >= 0) {
       matchedCurrentIndices.add(idx);
-      if (areFleetAircraftEqual(current[idx], item)) {
+      const existing = current[idx];
+      // Preserve existing route assignments unless incoming explicitly supplies them
+      const preservedTypes =
+        item.assignedRouteTypes.length > 0
+          ? [...item.assignedRouteTypes]
+          : [...(existing.assignedRouteTypes ?? [])];
+      const preservedGroups =
+        item.assignedRouteGroups.length > 0
+          ? [...item.assignedRouteGroups]
+          : [...(existing.assignedRouteGroups ?? [])];
+
+      const mergedItem: FleetAircraft = {
+        ...item,
+        assignedRouteTypes: preservedTypes,
+        assignedRouteGroups: preservedGroups,
+      };
+      replaceNext.push(mergedItem);
+
+      if (arePilopsFixedFieldsEqual(existing, item)) {
         unchangedCount += 1;
       } else {
-        mergeAllNext[idx] = { ...item };
+        mergeAllNext[idx] = mergedItem;
         updatedFixedCount += 1;
       }
     } else {
-      newAircraft.push({ ...item });
+      const freshItem: FleetAircraft = {
+        ...item,
+        assignedRouteTypes: [...(item.assignedRouteTypes ?? [])],
+        assignedRouteGroups: [...(item.assignedRouteGroups ?? [])],
+      };
+      newAircraft.push(freshItem);
+      replaceNext.push(freshItem);
       if (addNewOnlyNext.length < MAX_FLEET_AIRCRAFT) {
-        addNewOnlyNext.push({ ...item });
+        addNewOnlyNext.push(freshItem);
       }
       if (mergeAllNext.length < MAX_FLEET_AIRCRAFT) {
-        mergeAllNext.push({ ...item });
+        mergeAllNext.push(freshItem);
       }
     }
   }
@@ -293,8 +385,214 @@ export function diffFleetRosterImport(
     missingFromIncoming,
     addNewOnlyMerged: { aircrafts: addNewOnlyNext },
     mergeAllMerged: { aircrafts: mergeAllNext },
-    replaceMerged: { aircrafts: incoming.map((a) => ({ ...a })) },
+    replaceMerged: { aircrafts: replaceNext },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Fleet -> Route Resolution & Materialization Engine (DEAT Loader Compatible)
+// ---------------------------------------------------------------------------
+
+export interface RouteFleetResolution {
+  /** 'group' = matched by routeGroup (highest priority), 'type' = matched by route.type, 'legacy' = untouched legacy manual data */
+  source: 'group' | 'type' | 'legacy';
+  matchedAircraft: FleetAircraft[];
+  /** Pilops aircraftType names (type.name, e.g. "Airbus A320neo", "Douglas MD-11") */
+  aircraftTypes: string[];
+  /** Exact uppercase registration strings (e.g. "NFUHZD", "N9V4V1") */
+  registrations: string[];
+  /** Present when route has a routeGroup set, but 0 aircraft are assigned to that group yet */
+  unmatchedGroup?: string;
+}
+
+function listIncludesIgnoreCase(list: string[] | undefined, target: string): boolean {
+  if (!list || list.length === 0) return false;
+  const norm = target.trim().toLowerCase();
+  if (!norm) return false;
+  return list.some((entry) => entry.trim().toLowerCase() === norm);
+}
+
+/**
+ * Resolves the fleet aircraft for a single route.
+ * Priority:
+ *  1. If route.routeGroup is set -> match ONLY aircraft assigned to that Route Group.
+ *     (If 0 aircraft are assigned to that group yet, preserve legacy manual fields so migration loses no data.)
+ *  2. Otherwise -> match aircraft assigned to route.type.
+ *     (If 0 aircraft are assigned to that type yet, preserve legacy manual fields.)
+ */
+export function resolveFleetForRoute(
+  route: RouteSector,
+  fleet: FleetAircraft[],
+): RouteFleetResolution {
+  const group = (route.routeGroup ?? '').trim();
+
+  if (group) {
+    const matched = fleet.filter((ac) => listIncludesIgnoreCase(ac.assignedRouteGroups, group));
+    if (matched.length > 0) {
+      return buildMatchedResolution('group', matched);
+    }
+    return {
+      source: 'legacy',
+      matchedAircraft: [],
+      aircraftTypes: [...route.aircraftTypes],
+      registrations: [...(route.registrations ?? [])],
+      unmatchedGroup: group,
+    };
+  }
+
+  const routeType = (route.type ?? '').trim();
+  if (routeType) {
+    const matched = fleet.filter((ac) => listIncludesIgnoreCase(ac.assignedRouteTypes, routeType));
+    if (matched.length > 0) {
+      return buildMatchedResolution('type', matched);
+    }
+  }
+
+  return {
+    source: 'legacy',
+    matchedAircraft: [],
+    aircraftTypes: [...route.aircraftTypes],
+    registrations: [...(route.registrations ?? [])],
+  };
+}
+
+function buildMatchedResolution(
+  source: 'group' | 'type',
+  matched: FleetAircraft[],
+): RouteFleetResolution {
+  const typeSet = new Set<string>();
+  const regSet = new Set<string>();
+
+  for (const ac of matched) {
+    const typeName = ac.aircraftType.trim();
+    if (typeName) typeSet.add(typeName);
+    const reg = ac.registration.trim().toUpperCase();
+    if (reg) regSet.add(reg);
+  }
+
+  const aircraftTypes = [...typeSet].sort((a, b) => a.localeCompare(b));
+  const registrations = [...regSet].sort((a, b) => a.localeCompare(b));
+
+  return {
+    source,
+    matchedAircraft: matched,
+    aircraftTypes: aircraftTypes.length > 0 ? aircraftTypes : ['Unknown'],
+    registrations,
+  };
+}
+
+export interface FleetSyncPreview {
+  network: NetworkData;
+  fleetManagedCount: number;
+  legacyCount: number;
+  changedRoutesCount: number;
+}
+
+/**
+ * Materializes resolved Pilops aircraftType names & registrations onto every fleet-managed route
+ * in a NetworkData object so Firestore (and DEAT Loader) receives the exact arrays it expects,
+ * while leaving all un-migrated (Legacy) routes 100% untouched.
+ */
+export function applyFleetAssignmentsToNetwork(
+  network: NetworkData,
+  fleet: FleetAircraft[],
+): FleetSyncPreview {
+  let fleetManagedCount = 0;
+  let legacyCount = 0;
+  let changedRoutesCount = 0;
+
+  const nextRoutes: RouteSector[] = network.routes.map((route) => {
+    const res = resolveFleetForRoute(route, fleet);
+    if (res.source === 'legacy') {
+      legacyCount += 1;
+      return {
+        ...route,
+        aircraftTypes: [...route.aircraftTypes],
+        registrations: route.registrations ? [...route.registrations] : [],
+      };
+    }
+
+    fleetManagedCount += 1;
+    const typesChanged = !areStringListsEqual(route.aircraftTypes, res.aircraftTypes);
+    const regsChanged = !areStringListsEqual(route.registrations ?? [], res.registrations);
+    if (typesChanged || regsChanged) {
+      changedRoutesCount += 1;
+    }
+
+    return {
+      ...route,
+      aircraftTypes: res.aircraftTypes,
+      registrations: res.registrations,
+    };
+  });
+
+  return {
+    network: {
+      airports: network.airports.map((a) => ({ ...a })),
+      routes: nextRoutes,
+    },
+    fleetManagedCount,
+    legacyCount,
+    changedRoutesCount,
+  };
+}
+
+/**
+ * Counts how many routes in a route list are actually covered by a specific aircraft,
+ * respecting Route Group priority over Route Type.
+ */
+export function countRoutesCoveredByAircraft(
+  aircraft: FleetAircraft,
+  routes: RouteSector[],
+): number {
+  let count = 0;
+  for (const route of routes) {
+    const group = (route.routeGroup ?? '').trim();
+    if (group) {
+      if (listIncludesIgnoreCase(aircraft.assignedRouteGroups, group)) {
+        count += 1;
+      }
+    } else if (listIncludesIgnoreCase(aircraft.assignedRouteTypes, route.type)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function collectKnownRouteGroups(
+  routes: RouteSector[],
+  fleet: FleetAircraft[],
+): string[] {
+  const map = new Map<string, string>();
+  for (const r of routes) {
+    const g = (r.routeGroup ?? '').trim();
+    if (g && !map.has(g.toLowerCase())) map.set(g.toLowerCase(), g);
+  }
+  for (const ac of fleet) {
+    for (const g of ac.assignedRouteGroups ?? []) {
+      const clean = g.trim();
+      if (clean && !map.has(clean.toLowerCase())) map.set(clean.toLowerCase(), clean);
+    }
+  }
+  return [...map.values()].sort((a, b) => a.localeCompare(b));
+}
+
+export function collectKnownRouteTypes(
+  routes: RouteSector[],
+  fleet: FleetAircraft[],
+): string[] {
+  const map = new Map<string, string>();
+  for (const r of routes) {
+    const t = (r.type ?? '').trim();
+    if (t && !map.has(t.toLowerCase())) map.set(t.toLowerCase(), t);
+  }
+  for (const ac of fleet) {
+    for (const t of ac.assignedRouteTypes ?? []) {
+      const clean = t.trim();
+      if (clean && !map.has(clean.toLowerCase())) map.set(clean.toLowerCase(), clean);
+    }
+  }
+  return [...map.values()].sort((a, b) => a.localeCompare(b));
 }
 
 export function formatPilopsStatusLabel(status: string): string {

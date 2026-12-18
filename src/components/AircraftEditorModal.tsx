@@ -1,31 +1,46 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   CloudDownload,
   Download,
+  GitBranch,
   GitMerge,
   Loader2,
   LogOut,
   Plane,
+  Plus,
   Radio,
   Redo2,
   RefreshCw,
   Replace,
   RotateCcw,
   Search,
+  Tag,
   Undo2,
   Upload,
   X,
 } from 'lucide-react';
-import { FleetAircraft, FleetAircraftLiveState, FleetData } from '../types/network';
 import {
+  AdminWorkspace,
+  FleetAircraft,
+  FleetAircraftLiveState,
+  FleetData,
+  RouteSector,
+} from '../types/network';
+import {
+  applyFleetAssignmentsToNetwork,
   buildLiveStateLookup,
+  collectKnownRouteGroups,
+  collectKnownRouteTypes,
+  countRoutesCoveredByAircraft,
   diffFleetRosterImport,
   findLiveStateForAircraft,
   formatFuelValue,
   formatPilopsStatusLabel,
   normalizeRegistration,
+  sanitizeAssignmentList,
   sanitizeFleetLivePayload,
   sanitizeFleetPayload,
 } from '../utils/fleetUtils';
@@ -39,6 +54,7 @@ type FleetSortField =
   | 'registration'
   | 'aircraftType'
   | 'category'
+  | 'coverage'
   | 'currentLocation'
   | 'defaultLocation'
   | 'status'
@@ -55,6 +71,8 @@ interface PendingFleetImport {
 
 interface AircraftEditorModalProps {
   open: boolean;
+  workspace: AdminWorkspace;
+  workspaceRoutes: RouteSector[];
   firebaseReady: boolean;
   adminEmail: string | null;
   draft: FleetData;
@@ -73,7 +91,7 @@ interface AircraftEditorModalProps {
   onDiscardDraft: () => void;
   onReloadRemote: () => void;
   onDismissConflict: () => void;
-  onPublish: () => Promise<void>;
+  onPublish: (syncRoutes: boolean) => Promise<void>;
   onSignOut: () => Promise<void>;
   onClose: () => void;
   onNotify: (tone: 'info' | 'success' | 'warning' | 'error', text: string) => void;
@@ -116,8 +134,19 @@ function getStatusBadgeClasses(status: string): string {
   return 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] border-[var(--border)]';
 }
 
+function toggleInList(list: string[], value: string): string[] {
+  const norm = value.trim().toLowerCase();
+  const exists = list.some((item) => item.trim().toLowerCase() === norm);
+  if (exists) {
+    return list.filter((item) => item.trim().toLowerCase() !== norm);
+  }
+  return sanitizeAssignmentList([...list, value], 48);
+}
+
 export function AircraftEditorModal({
   open,
+  workspace,
+  workspaceRoutes,
   firebaseReady,
   adminEmail,
   draft,
@@ -144,6 +173,7 @@ export function AircraftEditorModal({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [categoryFilter, setCategoryFilter] = useState('ALL');
+  const [assignmentFilter, setAssignmentFilter] = useState('ALL');
   const [sortField, setSortField] = useState<FleetSortField>('registration');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
 
@@ -154,7 +184,16 @@ export function AircraftEditorModal({
   const [acType, setAcType] = useState('');
   const [acAirframe, setAcAirframe] = useState('');
   const [acCategory, setAcCategory] = useState('AIRLINERS');
+  const [acAssignedTypes, setAcAssignedTypes] = useState<string[]>([]);
+  const [acAssignedGroups, setAcAssignedGroups] = useState<string[]>([]);
+  const [newGroupInput, setNewGroupInput] = useState('');
   const [formError, setFormError] = useState('');
+
+  // Multi-select Bulk Assignment state
+  const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set());
+  const [bulkGroupValue, setBulkGroupValue] = useState('');
+  const [bulkTypeValue, setBulkTypeValue] = useState('');
+  const [syncRoutesOnPublish, setSyncRoutesOnPublish] = useState(true);
 
   // Dynamic Live Pilops Telemetry (kept strictly in memory — never saved to Firebase)
   const [liveStates, setLiveStates] = useState<FleetAircraftLiveState[]>([]);
@@ -180,18 +219,41 @@ export function AircraftEditorModal({
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
+  const isStaging = workspace === 'staging';
+
+  const knownRouteGroups = useMemo(
+    () => collectKnownRouteGroups(workspaceRoutes, draft.aircrafts),
+    [workspaceRoutes, draft.aircrafts],
+  );
+
+  const knownRouteTypes = useMemo(
+    () => collectKnownRouteTypes(workspaceRoutes, draft.aircrafts),
+    [workspaceRoutes, draft.aircrafts],
+  );
+
+  const syncPreview = useMemo(
+    () =>
+      applyFleetAssignmentsToNetwork(
+        { airports: [], routes: workspaceRoutes },
+        draft.aircrafts,
+      ),
+    [workspaceRoutes, draft.aircrafts],
+  );
+
   const liveLookup = useMemo(() => buildLiveStateLookup(liveStates), [liveStates]);
 
   const applyLiveStates = useCallback(
     (incomingLive: FleetAircraftLiveState[], fetchedAt: number | null) => {
       setLiveStates(incomingLive);
       setLiveRefreshedAt(fetchedAt ?? Date.now());
-      const incomingRoster = incomingLive.map((item) => ({
+      const incomingRoster: FleetAircraft[] = incomingLive.map((item) => ({
         id: item.id,
         registration: item.registration,
         aircraftType: '',
         simbriefAirframe: '',
         category: '',
+        assignedRouteTypes: [],
+        assignedRouteGroups: [],
       }));
       const diff = diffFleetRosterImport(draftRef.current.aircrafts, incomingRoster);
       setUntrackedPilopsCount(diff.newAircraft.length);
@@ -199,22 +261,35 @@ export function AircraftEditorModal({
     [],
   );
 
-  // Recompute untracked Pilops count when draft changes after live states were fetched
   useEffect(() => {
     if (liveStates.length === 0) {
       setUntrackedPilopsCount(0);
       return;
     }
-    const incomingRoster = liveStates.map((item) => ({
+    const incomingRoster: FleetAircraft[] = liveStates.map((item) => ({
       id: item.id,
       registration: item.registration,
       aircraftType: '',
       simbriefAirframe: '',
       category: '',
+      assignedRouteTypes: [],
+      assignedRouteGroups: [],
     }));
     const diff = diffFleetRosterImport(draft.aircrafts, incomingRoster);
     setUntrackedPilopsCount(diff.newAircraft.length);
   }, [draft.aircrafts, liveStates]);
+
+  // Clear invalid selection indices whenever aircraft list shrinks
+  useEffect(() => {
+    setSelectedIndices((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set<number>();
+      prev.forEach((idx) => {
+        if (idx >= 0 && idx < draft.aircrafts.length) next.add(idx);
+      });
+      return next.size === prev.size ? prev : next;
+    });
+  }, [draft.aircrafts.length]);
 
   const runLiveRefresh = useCallback(
     async ({ force, silent }: { force: boolean; silent: boolean }) => {
@@ -329,6 +404,8 @@ export function AircraftEditorModal({
     setLoaderNotice(null);
     setPendingImport(null);
     setConfirmDiscardOnClose(false);
+    setSelectedIndices(new Set());
+    setSyncRoutesOnPublish(true);
     if (isOnDeatLoaderOrigin()) {
       runLiveRefresh({ force: false, silent: true });
     }
@@ -397,6 +474,7 @@ export function AircraftEditorModal({
   }, [draft.aircrafts]);
 
   const fleetStats = useMemo(() => {
+    let assignedCount = 0;
     let liveMatched = 0;
     let available = 0;
     let inUse = 0;
@@ -404,6 +482,12 @@ export function AircraftEditorModal({
     let totalSeats = 0;
 
     draft.aircrafts.forEach((a) => {
+      if (
+        (a.assignedRouteGroups?.length ?? 0) > 0 ||
+        (a.assignedRouteTypes?.length ?? 0) > 0
+      ) {
+        assignedCount += 1;
+      }
       const live = findLiveStateForAircraft(a, liveLookup);
       if (!live) return;
       liveMatched += 1;
@@ -415,6 +499,7 @@ export function AircraftEditorModal({
 
     return {
       total: draft.aircrafts.length,
+      assignedCount,
       liveMatched,
       available,
       inUse,
@@ -428,12 +513,37 @@ export function AircraftEditorModal({
     const indexed = draft.aircrafts.map((aircraft, origIdx) => ({
       aircraft,
       origIdx,
+      coverage: countRoutesCoveredByAircraft(aircraft, workspaceRoutes),
       live: findLiveStateForAircraft(aircraft, liveLookup),
     }));
 
     const filtered = indexed.filter(({ aircraft, live }) => {
       if (statusFilter !== 'ALL' && (live?.status ?? '') !== statusFilter) return false;
       if (categoryFilter !== 'ALL' && aircraft.category !== categoryFilter) return false;
+
+      if (assignmentFilter === 'UNASSIGNED') {
+        if (
+          (aircraft.assignedRouteGroups?.length ?? 0) > 0 ||
+          (aircraft.assignedRouteTypes?.length ?? 0) > 0
+        ) {
+          return false;
+        }
+      } else if (assignmentFilter.startsWith('group:')) {
+        const target = assignmentFilter.slice(6).toLowerCase();
+        if (
+          !(aircraft.assignedRouteGroups ?? []).some((g) => g.trim().toLowerCase() === target)
+        ) {
+          return false;
+        }
+      } else if (assignmentFilter.startsWith('type:')) {
+        const target = assignmentFilter.slice(5).toLowerCase();
+        if (
+          !(aircraft.assignedRouteTypes ?? []).some((t) => t.trim().toLowerCase() === target)
+        ) {
+          return false;
+        }
+      }
+
       if (!q) return true;
       return (
         aircraft.registration.toLowerCase().includes(q) ||
@@ -441,6 +551,8 @@ export function AircraftEditorModal({
         aircraft.simbriefAirframe.toLowerCase().includes(q) ||
         aircraft.category.toLowerCase().includes(q) ||
         aircraft.id.toLowerCase().includes(q) ||
+        (aircraft.assignedRouteGroups ?? []).some((g) => g.toLowerCase().includes(q)) ||
+        (aircraft.assignedRouteTypes ?? []).some((t) => t.toLowerCase().includes(q)) ||
         (live?.currentLocation.toLowerCase().includes(q) ?? false) ||
         (live?.defaultLocation.toLowerCase().includes(q) ?? false) ||
         (live?.status.toLowerCase().includes(q) ?? false)
@@ -473,6 +585,8 @@ export function AircraftEditorModal({
           return aa.aircraftType.localeCompare(bb.aircraftType) * dir;
         case 'category':
           return aa.category.localeCompare(bb.category) * dir;
+        case 'coverage':
+          return (a.coverage - b.coverage) * dir;
         case 'currentLocation':
           return compareOptional(la?.currentLocation, lb?.currentLocation, (x, y) =>
             x.localeCompare(y),
@@ -505,7 +619,17 @@ export function AircraftEditorModal({
     });
 
     return filtered;
-  }, [draft.aircrafts, liveLookup, search, statusFilter, categoryFilter, sortField, sortDir]);
+  }, [
+    draft.aircrafts,
+    workspaceRoutes,
+    liveLookup,
+    search,
+    statusFilter,
+    categoryFilter,
+    assignmentFilter,
+    sortField,
+    sortDir,
+  ]);
 
   const rosterImportDiff = useMemo(() => {
     if (!pendingImport) return null;
@@ -518,6 +642,9 @@ export function AircraftEditorModal({
     if (!item) return null;
     return findLiveStateForAircraft(item, liveLookup);
   }, [editingIndex, draft.aircrafts, liveLookup]);
+
+  const allFilteredSelected =
+    filteredRows.length > 0 && filteredRows.every(({ origIdx }) => selectedIndices.has(origIdx));
 
   if (!open) return null;
 
@@ -536,6 +663,9 @@ export function AircraftEditorModal({
     setAcType('');
     setAcAirframe('');
     setAcCategory('AIRLINERS');
+    setAcAssignedTypes([]);
+    setAcAssignedGroups([]);
+    setNewGroupInput('');
     setFormError('');
   };
 
@@ -546,7 +676,17 @@ export function AircraftEditorModal({
     setAcType(aircraft.aircraftType);
     setAcAirframe(aircraft.simbriefAirframe);
     setAcCategory(aircraft.category || 'AIRLINERS');
+    setAcAssignedTypes([...(aircraft.assignedRouteTypes ?? [])]);
+    setAcAssignedGroups([...(aircraft.assignedRouteGroups ?? [])]);
+    setNewGroupInput('');
     setFormError('');
+  };
+
+  const handleAddCustomGroupToForm = () => {
+    const clean = newGroupInput.trim().slice(0, 48);
+    if (!clean) return;
+    setAcAssignedGroups((prev) => sanitizeAssignmentList([...prev, clean], 48));
+    setNewGroupInput('');
   };
 
   const handleSubmitAircraft = (e: React.FormEvent) => {
@@ -579,6 +719,8 @@ export function AircraftEditorModal({
       aircraftType: typeClean,
       simbriefAirframe: acAirframe.trim().toUpperCase().slice(0, 24),
       category: acCategory.trim().toUpperCase().slice(0, 40) || 'AIRLINERS',
+      assignedRouteTypes: sanitizeAssignmentList(acAssignedTypes, 40),
+      assignedRouteGroups: sanitizeAssignmentList(acAssignedGroups, 48),
     };
 
     onUpdateDraft((prev) => {
@@ -613,6 +755,86 @@ export function AircraftEditorModal({
     if (target) {
       onNotify('info', `Removed ${target.registration} from roster draft.`);
     }
+  };
+
+  // Multi-select & Bulk Assignment handlers
+  const handleToggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      setSelectedIndices((prev) => {
+        const next = new Set(prev);
+        filteredRows.forEach(({ origIdx }) => next.delete(origIdx));
+        return next;
+      });
+    } else {
+      setSelectedIndices((prev) => {
+        const next = new Set(prev);
+        filteredRows.forEach(({ origIdx }) => next.add(origIdx));
+        return next;
+      });
+    }
+  };
+
+  const handleToggleRowCheckbox = (origIdx: number) => {
+    setSelectedIndices((prev) => {
+      const next = new Set(prev);
+      if (next.has(origIdx)) next.delete(origIdx);
+      else next.add(origIdx);
+      return next;
+    });
+  };
+
+  const handleBulkModifyAssignment = (
+    kind: 'group' | 'type',
+    action: 'add' | 'remove',
+    rawValue: string,
+  ) => {
+    const clean = rawValue.trim().slice(0, kind === 'group' ? 48 : 40);
+    if (!clean || selectedIndices.size === 0) return;
+
+    const norm = clean.toLowerCase();
+    onUpdateDraft((prev) => ({
+      aircrafts: prev.aircrafts.map((ac, idx) => {
+        if (!selectedIndices.has(idx)) return ac;
+        if (kind === 'group') {
+          const cur = ac.assignedRouteGroups ?? [];
+          const nextGroups =
+            action === 'add'
+              ? sanitizeAssignmentList([...cur, clean], 48)
+              : cur.filter((g) => g.trim().toLowerCase() !== norm);
+          return { ...ac, assignedRouteGroups: nextGroups };
+        }
+        const cur = ac.assignedRouteTypes ?? [];
+        const nextTypes =
+          action === 'add'
+            ? sanitizeAssignmentList([...cur, clean], 40)
+            : cur.filter((t) => t.trim().toLowerCase() !== norm);
+        return { ...ac, assignedRouteTypes: nextTypes };
+      }),
+    }));
+
+    // Keep form in sync if editing one of the selected aircraft
+    if (editingIndex !== null && selectedIndices.has(editingIndex)) {
+      if (kind === 'group') {
+        setAcAssignedGroups((prev) =>
+          action === 'add'
+            ? sanitizeAssignmentList([...prev, clean], 48)
+            : prev.filter((g) => g.trim().toLowerCase() !== norm),
+        );
+      } else {
+        setAcAssignedTypes((prev) =>
+          action === 'add'
+            ? sanitizeAssignmentList([...prev, clean], 40)
+            : prev.filter((t) => t.trim().toLowerCase() !== norm),
+        );
+      }
+    }
+
+    onNotify(
+      'success',
+      `${action === 'add' ? 'Assigned' : 'Removed'} ${kind === 'group' ? 'Route Group' : 'Route Type'} "${clean}" ${
+        action === 'add' ? 'to' : 'from'
+      } ${selectedIndices.size} aircraft.`,
+    );
   };
 
   const handleImportRosterFromPilops = async () => {
@@ -668,7 +890,6 @@ export function AircraftEditorModal({
         return;
       }
 
-      // Always update live telemetry in memory as well
       applyLiveStates(res.liveStates, res.fetchedAt);
 
       if (res.aircrafts.length === 0) {
@@ -721,7 +942,6 @@ export function AircraftEditorModal({
           ? parsed.fetchedAt
           : null;
 
-      // If the JSON file also includes Pilops live fields, populate live columns in memory too
       const liveFromFile = sanitizeFleetLivePayload(parsed);
       if (liveFromFile.length > 0) {
         applyLiveStates(liveFromFile, fetchedAt);
@@ -755,13 +975,13 @@ export function AircraftEditorModal({
           rosterImportDiff.updatedFixedCount
             ? `, ${rosterImportDiff.updatedFixedCount} updated`
             : ''
-        }.`,
+        } (existing route assignments preserved).`,
       );
     } else {
       onUpdateDraft(() => rosterImportDiff.replaceMerged, pendingImport.fetchedAt);
       onNotify(
         'success',
-        `Replaced fleet roster with ${pendingImport.aircrafts.length} aircraft from ${pendingImport.sourceLabel}.`,
+        `Replaced fleet roster with ${pendingImport.aircrafts.length} aircraft from ${pendingImport.sourceLabel} (matched route assignments preserved).`,
       );
     }
     resetForm();
@@ -788,7 +1008,7 @@ export function AircraftEditorModal({
       setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
     } else {
       setSortField(field);
-      setSortDir(field === 'seats' || field === 'fuelPercent' ? 'desc' : 'asc');
+      setSortDir(field === 'seats' || field === 'fuelPercent' || field === 'coverage' ? 'desc' : 'asc');
     }
   };
 
@@ -796,6 +1016,8 @@ export function AircraftEditorModal({
     sortField === field ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '';
 
   const hasLiveData = liveRefreshedAt !== null;
+  const canPublish = isDirty || (syncRoutesOnPublish && syncPreview.changedRoutesCount > 0);
+  const workspaceLabel = isStaging ? 'Staging' : 'Live';
 
   return (
     <div
@@ -821,6 +1043,12 @@ export function AircraftEditorModal({
             >
               Aircraft Editor
             </h2>
+            {isStaging && (
+              <span className="inline-flex items-center gap-1 rounded bg-violet-600/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-violet-700 dark:text-violet-300 whitespace-nowrap">
+                <GitBranch className="h-3 w-3" />
+                <span>Sync Target: Staging</span>
+              </span>
+            )}
             {isDirty ? (
               <span className="font-mono text-[11px] font-semibold text-amber-700 dark:text-amber-400 whitespace-nowrap">
                 · Unsaved roster changes
@@ -975,41 +1203,39 @@ export function AircraftEditorModal({
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface)] px-4 sm:px-5 py-3">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 font-mono text-[11px]">
             <span className="text-[var(--ink)] font-semibold tabular-nums">
-              {fleetStats.total} Roster
+              {fleetStats.total} Roster ({fleetStats.assignedCount} Assigned)
+            </span>
+            <span className="text-violet-700 dark:text-violet-300 tabular-nums">
+              {syncPreview.fleetManagedCount}/{workspaceRoutes.length} {workspaceLabel} Routes
+              Covered
             </span>
             {hasLiveData ? (
               <>
                 <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 tabular-nums">
                   <Radio className="h-3 w-3" />
-                  <span>{fleetStats.available} Available</span>
+                  <span>{fleetStats.available} Avail</span>
                 </span>
                 <span className="text-amber-700 dark:text-amber-400 tabular-nums">
                   {fleetStats.inUse} In Use
                 </span>
-                <span className="text-[var(--ink-secondary)] tabular-nums">
-                  {fleetStats.parked} Parked
-                </span>
-                <span className="text-[var(--ink-secondary)] tabular-nums">
-                  {fleetStats.totalSeats.toLocaleString()} Seats
-                </span>
-                <span className="text-[var(--ink-muted)] hidden md:inline">
-                  · Live refreshed {formatTimeOnly(liveRefreshedAt)}
+                <span className="text-[var(--ink-muted)] hidden xl:inline">
+                  · Live {formatTimeOnly(liveRefreshedAt)}
                 </span>
               </>
             ) : (
-              <span className="text-[var(--ink-muted)]">
-                Live Pilops values not loaded · Connect DEAT Loader & click Refresh
+              <span className="text-[var(--ink-muted)] hidden md:inline">
+                Live values not loaded
               </span>
             )}
             {lastUpdatedAt && (
-              <span className="text-[var(--ink-muted)] hidden xl:inline">
+              <span className="text-[var(--ink-muted)] hidden 2xl:inline">
                 · Saved {formatTimestamp(lastUpdatedAt)}
                 {lastUpdatedByEmail ? ` by ${lastUpdatedByEmail}` : ''}
               </span>
             )}
             {!lastUpdatedAt && pilopsFetchedAt && (
-              <span className="text-[var(--ink-muted)] hidden xl:inline">
-                · Last import {formatTimestamp(pilopsFetchedAt)}
+              <span className="text-[var(--ink-muted)] hidden 2xl:inline">
+                · Imported {formatTimestamp(pilopsFetchedAt)}
               </span>
             )}
           </div>
@@ -1078,8 +1304,8 @@ export function AircraftEditorModal({
 
         {/* Main Workspace Body */}
         <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3">
-          <div className="grid grid-cols-1 xl:grid-cols-[330px_minmax(0,1fr)] gap-3 sm:gap-4 h-full min-h-0">
-            {/* Left Panel: Fixed Roster Form + Read-Only Live Snapshot */}
+          <div className="grid grid-cols-1 xl:grid-cols-[350px_minmax(0,1fr)] gap-3 sm:gap-4 h-full min-h-0">
+            {/* Left Panel: Fixed Roster & Route Assignment Form */}
             <div className="space-y-3 self-start">
               <section className="flex flex-col rounded border border-[var(--border)] bg-[var(--surface-alt)]/50 p-3.5 space-y-3">
                 <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] pb-2">
@@ -1090,7 +1316,7 @@ export function AircraftEditorModal({
                         : 'Add Roster Aircraft'}
                     </h3>
                     <p className="font-mono text-[10px] text-[var(--ink-muted)] mt-0.5">
-                      Fixed fields saved in Firebase
+                      Fixed fields &amp; route assignments (Firebase)
                     </p>
                   </div>
                   {editingIndex !== null && (
@@ -1104,7 +1330,7 @@ export function AircraftEditorModal({
                   )}
                 </div>
 
-                <form onSubmit={handleSubmitAircraft} className="space-y-2.5">
+                <form onSubmit={handleSubmitAircraft} className="space-y-3">
                   <div className="grid grid-cols-2 gap-2">
                     <div>
                       <label
@@ -1147,7 +1373,7 @@ export function AircraftEditorModal({
                       htmlFor="ac-type"
                       className="block font-mono text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-muted)] mb-1"
                     >
-                      Aircraft Type *
+                      Aircraft Type (Pilops type.name) *
                     </label>
                     <input
                       id="ac-type"
@@ -1186,6 +1412,123 @@ export function AircraftEditorModal({
                     </datalist>
                   </div>
 
+                  {/* Assigned Route Groups (Priority 1) */}
+                  <div className="space-y-1.5 border-t border-[var(--border)] pt-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-[10px] font-bold uppercase tracking-wide text-violet-700 dark:text-violet-300">
+                        Assigned Route Groups (Priority)
+                      </span>
+                      <span className="font-mono text-[9.5px] text-[var(--ink-muted)]">
+                        Overrides Type
+                      </span>
+                    </div>
+
+                    {knownRouteGroups.length > 0 || acAssignedGroups.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {sanitizeAssignmentList([...knownRouteGroups, ...acAssignedGroups], 48).map(
+                          (group) => {
+                            const active = acAssignedGroups.some(
+                              (g) => g.toLowerCase() === group.toLowerCase(),
+                            );
+                            return (
+                              <button
+                                key={group}
+                                type="button"
+                                onClick={() =>
+                                  setAcAssignedGroups((prev) => toggleInList(prev, group))
+                                }
+                                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10.5px] font-medium transition-colors ${
+                                  active
+                                    ? 'border-violet-600 bg-violet-600 text-white'
+                                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:border-violet-500/50 hover:text-[var(--ink)]'
+                                }`}
+                              >
+                                {active && <Check className="h-2.5 w-2.5" />}
+                                <span>{group}</span>
+                              </button>
+                            );
+                          },
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[var(--ink-muted)]">
+                        No route groups yet — type a group name below or tag routes in Network
+                        Editor.
+                      </p>
+                    )}
+
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={newGroupInput}
+                        onChange={(e) => setNewGroupInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddCustomGroupToForm();
+                          }
+                        }}
+                        placeholder="Add new route group (e.g. EU Narrowbody)"
+                        maxLength={48}
+                        className="h-7 flex-1 rounded border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-violet-600 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={!newGroupInput.trim()}
+                        onClick={handleAddCustomGroupToForm}
+                        className="inline-flex h-7 items-center gap-1 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[10.5px] font-semibold text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-40"
+                      >
+                        <Plus className="h-3 w-3" />
+                        <span>Add</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Assigned Route Types (Priority 2 — Fallback when route has no Route Group) */}
+                  <div className="space-y-1.5 border-t border-[var(--border)] pt-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-[10px] font-bold uppercase tracking-wide text-[var(--ink-secondary)]">
+                        Assigned Route Types
+                      </span>
+                      <span className="font-mono text-[9.5px] text-[var(--ink-muted)]">
+                        Routes without Group
+                      </span>
+                    </div>
+
+                    {knownRouteTypes.length > 0 || acAssignedTypes.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {sanitizeAssignmentList([...knownRouteTypes, ...acAssignedTypes], 40).map(
+                          (rt) => {
+                            const active = acAssignedTypes.some(
+                              (t) => t.toLowerCase() === rt.toLowerCase(),
+                            );
+                            return (
+                              <button
+                                key={rt}
+                                type="button"
+                                onClick={() =>
+                                  setAcAssignedTypes((prev) => toggleInList(prev, rt))
+                                }
+                                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10.5px] font-medium transition-colors ${
+                                  active
+                                    ? 'border-[#EE1C25] bg-[#EE1C25] text-white'
+                                    : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:border-[#EE1C25]/50 hover:text-[var(--ink)]'
+                                }`}
+                              >
+                                {active && <Check className="h-2.5 w-2.5" />}
+                                <span>{rt}</span>
+                              </button>
+                            );
+                          },
+                        )}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-[var(--ink-muted)]">
+                        No route types found in current workspace.
+                      </p>
+                    )}
+                  </div>
+
                   {acId && (
                     <div className="pt-0.5 font-mono text-[10px] text-[var(--ink-muted)] truncate">
                       Pilops ID: {acId}
@@ -1214,11 +1557,6 @@ export function AircraftEditorModal({
                     </button>
                   </div>
                 </form>
-
-                <p className="border-t border-[var(--border)] pt-2.5 text-[11px] leading-relaxed text-[var(--ink-muted)]">
-                  Dynamic values (Current, Default, Status, Parked, Op Area, Seats &amp; Fuel) load
-                  live via <strong>Refresh Live Data</strong> and are not stored in Firebase.
-                </p>
               </section>
 
               {/* Read-Only Live Snapshot Card for Selected Aircraft */}
@@ -1289,7 +1627,7 @@ export function AircraftEditorModal({
               )}
             </div>
 
-            {/* Right Table Panel: Split Fixed Roster | Live Pilops Telemetry */}
+            {/* Right Table Panel: Bulk Assign + Split Fixed Roster | Live Pilops Telemetry */}
             <section className="flex flex-col min-w-0 rounded border border-[var(--border)] bg-[var(--surface)] overflow-hidden">
               {/* Filter Toolbar */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-alt)]/60 px-3 py-2">
@@ -1300,11 +1638,39 @@ export function AircraftEditorModal({
                       type="text"
                       value={search}
                       onChange={(e) => setSearch(e.target.value)}
-                      placeholder="Search reg, type, airframe, ICAO..."
+                      placeholder="Search reg, type, group, ICAO..."
                       aria-label="Search fleet aircraft"
                       className="h-8 w-full rounded border border-[var(--border)] bg-[var(--surface)] pl-8 pr-2.5 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-[#EE1C25] focus:outline-none"
                     />
                   </div>
+
+                  <select
+                    value={assignmentFilter}
+                    onChange={(e) => setAssignmentFilter(e.target.value)}
+                    aria-label="Filter by assignment"
+                    className="h-8 rounded border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[11px] text-[var(--ink)] focus:border-[#EE1C25] focus:outline-none"
+                  >
+                    <option value="ALL">All Assignments</option>
+                    <option value="UNASSIGNED">Unassigned Only</option>
+                    {knownRouteGroups.length > 0 && (
+                      <optgroup label="Route Groups">
+                        {knownRouteGroups.map((g) => (
+                          <option key={`g-${g}`} value={`group:${g}`}>
+                            Group: {g}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {knownRouteTypes.length > 0 && (
+                      <optgroup label="Route Types">
+                        {knownRouteTypes.map((t) => (
+                          <option key={`t-${t}`} value={`type:${t}`}>
+                            Type: {t}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                  </select>
 
                   {categoryOptions.length > 0 && (
                     <select
@@ -1344,6 +1710,93 @@ export function AircraftEditorModal({
                 </span>
               </div>
 
+              {/* Bulk Assign Bar (visible when 1+ rows checked) */}
+              {selectedIndices.size > 0 && (
+                <div className="flex flex-wrap items-center gap-2 border-b border-violet-500/35 bg-violet-500/[0.08] px-3 py-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-bold text-violet-700 dark:text-violet-300 whitespace-nowrap">
+                    <Tag className="h-3.5 w-3.5" />
+                    <span>{selectedIndices.size} selected</span>
+                  </span>
+
+                  {/* Bulk Route Group */}
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="text"
+                      list="bulk-fleet-group-list"
+                      value={bulkGroupValue}
+                      onChange={(e) => setBulkGroupValue(e.target.value)}
+                      placeholder="Route Group..."
+                      maxLength={48}
+                      className="h-7 w-40 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 text-[11px] text-[var(--ink)] focus:border-violet-600 focus:outline-none"
+                    />
+                    <datalist id="bulk-fleet-group-list">
+                      {knownRouteGroups.map((g) => (
+                        <option key={g} value={g} />
+                      ))}
+                    </datalist>
+                    <button
+                      type="button"
+                      disabled={!bulkGroupValue.trim()}
+                      onClick={() => handleBulkModifyAssignment('group', 'add', bulkGroupValue)}
+                      className="h-7 rounded bg-violet-600 px-2 font-mono text-[10.5px] font-semibold text-white hover:bg-violet-700 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      + Group
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!bulkGroupValue.trim()}
+                      onClick={() => handleBulkModifyAssignment('group', 'remove', bulkGroupValue)}
+                      className="h-7 rounded border border-violet-600/40 bg-[var(--surface)] px-2 font-mono text-[10.5px] font-semibold text-violet-700 dark:text-violet-300 hover:bg-violet-500/10 disabled:opacity-40 whitespace-nowrap"
+                    >
+                      − Group
+                    </button>
+                  </div>
+
+                  {/* Bulk Route Type */}
+                  {knownRouteTypes.length > 0 && (
+                    <div className="flex items-center gap-1">
+                      <select
+                        value={bulkTypeValue}
+                        onChange={(e) => setBulkTypeValue(e.target.value)}
+                        aria-label="Select route type for bulk assign"
+                        className="h-7 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[10.5px] text-[var(--ink)] focus:border-[#EE1C25] focus:outline-none"
+                      >
+                        <option value="">Route Type...</option>
+                        {knownRouteTypes.map((t) => (
+                          <option key={t} value={t}>
+                            {t}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!bulkTypeValue}
+                        onClick={() => handleBulkModifyAssignment('type', 'add', bulkTypeValue)}
+                        className="h-7 rounded bg-[#EE1C25] px-2 font-mono text-[10.5px] font-semibold text-white hover:bg-[#cc121a] disabled:opacity-40 whitespace-nowrap"
+                      >
+                        + Type
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!bulkTypeValue}
+                        onClick={() => handleBulkModifyAssignment('type', 'remove', bulkTypeValue)}
+                        className="h-7 rounded border border-red-500/40 bg-[var(--surface)] px-2 font-mono text-[10.5px] font-semibold text-[#EE1C25] hover:bg-red-500/10 disabled:opacity-40 whitespace-nowrap"
+                      >
+                        − Type
+                      </button>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIndices(new Set())}
+                    className="ml-auto font-mono text-[10.5px] text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                  >
+                    Clear selection
+                  </button>
+                </div>
+              )}
+
               {/* Scrollable Split Fleet Table */}
               <div className="flex-1 overflow-auto min-h-[360px]">
                 <table className="w-full border-collapse text-left text-xs">
@@ -1351,10 +1804,10 @@ export function AircraftEditorModal({
                     {/* Group Header Row: Fixed vs. Live */}
                     <tr className="border-b border-[var(--border)]">
                       <th
-                        colSpan={3}
+                        colSpan={5}
                         className="px-2.5 py-1.5 text-[9.5px] font-bold tracking-wider text-[var(--ink-secondary)] bg-[var(--surface-alt)]"
                       >
-                        Fixed Roster (Saved in Firebase)
+                        Fixed Roster &amp; Route Assignments (Saved in Firebase)
                       </th>
                       <th
                         colSpan={7}
@@ -1366,7 +1819,16 @@ export function AircraftEditorModal({
                     </tr>
                     {/* Column Header Row */}
                     <tr className="border-b border-[var(--border)] text-[10.5px]">
-                      <th className="px-2.5 py-2 whitespace-nowrap">
+                      <th className="w-8 px-2 py-2 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allFilteredSelected}
+                          onChange={handleToggleSelectAllFiltered}
+                          aria-label="Select all visible aircraft"
+                          className="h-3.5 w-3.5 accent-violet-600 cursor-pointer"
+                        />
+                      </th>
+                      <th className="px-2 py-2 whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => toggleSort('registration')}
@@ -1391,6 +1853,15 @@ export function AircraftEditorModal({
                           className="hover:text-[var(--ink)]"
                         >
                           Category{sortIndicator('category')}
+                        </button>
+                      </th>
+                      <th className="px-2 py-2 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => toggleSort('coverage')}
+                          className="hover:text-[var(--ink)]"
+                        >
+                          Assignments / Coverage{sortIndicator('coverage')}
                         </button>
                       </th>
                       <th className="border-l-2 border-[var(--border-strong)] px-2.5 py-2 whitespace-nowrap">
@@ -1465,7 +1936,7 @@ export function AircraftEditorModal({
                     {filteredRows.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={11}
+                          colSpan={13}
                           className="px-4 py-12 text-center text-xs text-[var(--ink-muted)]"
                         >
                           {draft.aircrafts.length === 0 ? (
@@ -1484,8 +1955,9 @@ export function AircraftEditorModal({
                         </td>
                       </tr>
                     ) : (
-                      filteredRows.map(({ aircraft, origIdx, live }) => {
+                      filteredRows.map(({ aircraft, origIdx, coverage, live }) => {
                         const isSelected = editingIndex === origIdx;
+                        const isChecked = selectedIndices.has(origIdx);
                         const fuelColor = live
                           ? live.fuelPercent <= 15
                             ? 'bg-red-500'
@@ -1493,6 +1965,10 @@ export function AircraftEditorModal({
                               ? 'bg-amber-500'
                               : 'bg-emerald-500'
                           : '';
+                        const groups = aircraft.assignedRouteGroups ?? [];
+                        const types = aircraft.assignedRouteTypes ?? [];
+                        const hasAnyAssignment = groups.length > 0 || types.length > 0;
+
                         return (
                           <tr
                             key={`${aircraft.id}-${aircraft.registration}-${origIdx}`}
@@ -1500,11 +1976,27 @@ export function AircraftEditorModal({
                             className={`cursor-pointer transition-colors ${
                               isSelected
                                 ? 'bg-[#EE1C25]/[0.08]'
-                                : 'hover:bg-[var(--surface-alt)]/80'
+                                : isChecked
+                                  ? 'bg-violet-500/[0.06]'
+                                  : 'hover:bg-[var(--surface-alt)]/80'
                             }`}
                           >
+                            {/* Checkbox */}
+                            <td
+                              className="px-2 py-2 text-center"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => handleToggleRowCheckbox(origIdx)}
+                                aria-label={`Select ${aircraft.registration}`}
+                                className="h-3.5 w-3.5 accent-violet-600 cursor-pointer"
+                              />
+                            </td>
+
                             {/* Fixed Roster Cells */}
-                            <td className="px-2.5 py-2 font-mono font-bold text-[var(--ink)] whitespace-nowrap">
+                            <td className="px-2 py-2 font-mono font-bold text-[var(--ink)] whitespace-nowrap">
                               {aircraft.registration}
                             </td>
                             <td className="px-2 py-2 whitespace-nowrap">
@@ -1522,15 +2014,48 @@ export function AircraftEditorModal({
                             <td className="px-2 py-2 font-mono text-[11px] text-[var(--ink-secondary)] whitespace-nowrap">
                               {aircraft.category || '—'}
                             </td>
+                            <td className="px-2 py-2 max-w-[260px]">
+                              {hasAnyAssignment ? (
+                                <div className="flex flex-wrap items-center gap-1">
+                                  {groups.map((g) => (
+                                    <span
+                                      key={`g-${g}`}
+                                      className="rounded border border-violet-500/35 bg-violet-500/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-violet-700 dark:text-violet-300"
+                                    >
+                                      {g}
+                                    </span>
+                                  ))}
+                                  {types.map((t) => (
+                                    <span
+                                      key={`t-${t}`}
+                                      className="rounded border border-red-500/30 bg-red-500/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[#EE1C25]"
+                                    >
+                                      {t}
+                                    </span>
+                                  ))}
+                                  <span className="font-mono text-[10px] tabular-nums text-[var(--ink-muted)] pl-0.5">
+                                    · {coverage} rt
+                                  </span>
+                                </div>
+                              ) : (
+                                <span className="font-mono text-[10.5px] text-[var(--ink-muted)]">
+                                  Unassigned
+                                </span>
+                              )}
+                            </td>
 
                             {/* Dynamic Live Pilops Cells */}
                             <td className="border-l-2 border-[var(--border-strong)] px-2.5 py-2 font-mono font-semibold text-[var(--ink)] whitespace-nowrap">
-                              {live ? live.currentLocation || '—' : (
+                              {live ? (
+                                live.currentLocation || '—'
+                              ) : (
                                 <span className="font-normal text-[var(--ink-muted)]">—</span>
                               )}
                             </td>
                             <td className="px-2 py-2 font-mono text-[var(--ink-secondary)] whitespace-nowrap">
-                              {live ? live.defaultLocation || '—' : (
+                              {live ? (
+                                live.defaultLocation || '—'
+                              ) : (
                                 <span className="text-[var(--ink-muted)]">—</span>
                               )}
                             </td>
@@ -1676,12 +2201,27 @@ export function AircraftEditorModal({
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            {!firebaseReady && (
-              <span className="hidden md:inline font-mono text-[11px] text-[var(--ink-muted)]">
-                Local preview · replace firebase-config.js for live sync
-              </span>
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Progressive Loader-Safe Route Sync Toggle */}
+            {syncPreview.fleetManagedCount > 0 && (
+              <label
+                className="inline-flex items-center gap-2 rounded border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--ink)] cursor-pointer select-none"
+                title="Automatically writes Pilops aircraftType names & registrations onto matched routes for DEAT Loader. Unmatched legacy routes stay untouched."
+              >
+                <input
+                  type="checkbox"
+                  checked={syncRoutesOnPublish}
+                  onChange={(e) => setSyncRoutesOnPublish(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-[#EE1C25]"
+                />
+                <span>
+                  Sync {syncPreview.changedRoutesCount > 0 ? `${syncPreview.changedRoutesCount} updated` : `${syncPreview.fleetManagedCount} matched`}{' '}
+                  {workspaceLabel} routes
+                  {syncPreview.legacyCount > 0 ? ` (${syncPreview.legacyCount} legacy untouched)` : ''}
+                </span>
+              </label>
             )}
+
             <button
               type="button"
               onClick={requestClose}
@@ -1691,15 +2231,21 @@ export function AircraftEditorModal({
             </button>
             <button
               type="button"
-              disabled={publishing || !isDirty}
-              onClick={onPublish}
-              className="h-9 rounded bg-[#EE1C25] px-4 font-mono text-xs font-semibold text-white hover:bg-[#cc121a] disabled:opacity-45 transition-colors whitespace-nowrap"
+              disabled={publishing || !canPublish}
+              onClick={() => onPublish(syncRoutesOnPublish)}
+              className={`h-9 rounded px-4 font-mono text-xs font-semibold text-white disabled:opacity-45 transition-colors whitespace-nowrap ${
+                isStaging && syncRoutesOnPublish && syncPreview.changedRoutesCount > 0
+                  ? 'bg-violet-600 hover:bg-violet-700'
+                  : 'bg-[#EE1C25] hover:bg-[#cc121a]'
+              }`}
             >
               {publishing
                 ? 'Publishing...'
-                : firebaseReady
-                  ? 'Publish Roster to Firebase'
-                  : 'Apply Roster Changes'}
+                : syncRoutesOnPublish && syncPreview.changedRoutesCount > 0
+                  ? `Publish & Sync ${workspaceLabel}`
+                  : firebaseReady
+                    ? 'Publish Roster to Firebase'
+                    : 'Apply Roster Changes'}
             </button>
           </div>
         </div>
@@ -1743,7 +2289,6 @@ export function AircraftEditorModal({
               </div>
 
               <div className="p-5 space-y-3">
-                {/* Summary of Roster Differences */}
                 <div className="flex flex-wrap gap-2 font-mono text-[10.5px]">
                   <span className="rounded bg-emerald-500/12 px-2 py-0.5 font-semibold text-emerald-700 dark:text-emerald-300">
                     +{rosterImportDiff.newAircraft.length} new aircraft
@@ -1760,7 +2305,6 @@ export function AircraftEditorModal({
                   )}
                 </div>
 
-                {/* Preview of newly detected aircraft */}
                 {rosterImportDiff.newAircraft.length > 0 && (
                   <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-alt)]/50 px-3 py-2 text-[11px]">
                     <div className="font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)] mb-1">
@@ -1785,7 +2329,6 @@ export function AircraftEditorModal({
                   </div>
                 )}
 
-                {/* Option 1: Add New Only / Merge */}
                 <button
                   type="button"
                   disabled={
@@ -1809,17 +2352,12 @@ export function AircraftEditorModal({
                         : `Add ${rosterImportDiff.newAircraft.length} new aircraft only`}
                     </div>
                     <p className="mt-0.5 text-[11.5px] text-[var(--ink-secondary)] leading-snug">
-                      Keeps your existing {draft.aircrafts.length} roster entries intact and only
-                      adds newly owned aircraft
-                      {rosterImportDiff.updatedFixedCount > 0
-                        ? ' (plus updates changed type/airframe/category)'
-                        : ''}
-                      .
+                      Keeps your existing {draft.aircrafts.length} roster entries and all their
+                      Route Type / Route Group assignments intact.
                     </p>
                   </div>
                 </button>
 
-                {/* Option 2: Replace Entire Roster */}
                 <button
                   type="button"
                   onClick={() => handleConfirmPendingImport('replace')}
@@ -1833,12 +2371,13 @@ export function AircraftEditorModal({
                       Replace entire roster
                     </div>
                     <p className="mt-0.5 text-[11.5px] text-[var(--ink-secondary)] leading-snug">
-                      Replaces all {draft.aircrafts.length} saved roster entries with the{' '}
-                      {pendingImport.aircrafts.length} aircraft currently owned in Pilops
+                      Replaces your roster with the {pendingImport.aircrafts.length} aircraft
+                      currently owned in Pilops (preserves existing Route Type &amp; Group
+                      assignments on matched aircraft
                       {rosterImportDiff.missingFromIncoming.length > 0
-                        ? ` (removes ${rosterImportDiff.missingFromIncoming.length} no longer in Pilops)`
+                        ? `, removes ${rosterImportDiff.missingFromIncoming.length} sold`
                         : ''}
-                      .
+                      ).
                     </p>
                   </div>
                 </button>

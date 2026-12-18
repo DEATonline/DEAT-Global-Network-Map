@@ -249,6 +249,7 @@ export function sanitizeNetworkPayload(payload: unknown): NetworkData {
     const registrations = parseRegistrationList(r.registrations ?? r.registration);
     const color = isValidHexColor(r.color) ? r.color : legacyColor;
     const routeType = String(r.type ?? r.frequency ?? 'Scheduled').trim().slice(0, 40) || 'Scheduled';
+    const routeGroup = typeof r.routeGroup === 'string' ? r.routeGroup.trim().slice(0, 48) : '';
 
     routes.push({
       origin,
@@ -256,6 +257,7 @@ export function sanitizeNetworkPayload(payload: unknown): NetworkData {
       aircraftTypes: list.length ? list : ['A320neo'],
       registrations,
       type: routeType,
+      ...(routeGroup ? { routeGroup } : {}),
       remarks: String(r.remarks ?? '').trim().slice(0, 300),
       color,
       active: r.active === undefined ? true : Boolean(r.active),
@@ -840,7 +842,11 @@ export function inferContinentFromCoords(lat: number, lon: number): Continent {
 export function cloneNetworkData(data: NetworkData): NetworkData {
   return {
     airports: data.airports.map((a) => ({ ...a })),
-    routes: data.routes.map((r) => ({ ...r, aircraftTypes: [...r.aircraftTypes] })),
+    routes: data.routes.map((r) => ({
+      ...r,
+      aircraftTypes: [...r.aircraftTypes],
+      registrations: r.registrations ? [...r.registrations] : [],
+    })),
   };
 }
 
@@ -868,6 +874,7 @@ export function getRouteContentSignature(r: RouteSector): string {
     aircraftTypes: [...r.aircraftTypes].sort(),
     registrations: [...(r.registrations ?? [])].sort(),
     type: r.type,
+    routeGroup: (r.routeGroup ?? '').trim(),
     remarks: r.remarks,
     color: r.color.toLowerCase(),
     active: r.active !== false,
@@ -1021,6 +1028,7 @@ export function mergeImportedIntoWorkspace(
   const nextRoutes = current.routes.map((r) => ({
     ...r,
     aircraftTypes: [...r.aircraftTypes],
+    registrations: r.registrations ? [...r.registrations] : [],
   }));
   const existingSigs = new Set(nextRoutes.map(getRouteContentSignature));
   let addedRoutes = 0;
@@ -1031,7 +1039,11 @@ export function mergeImportedIntoWorkspace(
     }
     const sig = getRouteContentSignature(r);
     if (!existingSigs.has(sig)) {
-      nextRoutes.push({ ...r, aircraftTypes: [...r.aircraftTypes] });
+      nextRoutes.push({
+        ...r,
+        aircraftTypes: [...r.aircraftTypes],
+        registrations: r.registrations ? [...r.registrations] : [],
+      });
       existingSigs.add(sig);
       addedRoutes += 1;
     }
@@ -1068,6 +1080,7 @@ export function mergeNewItemsIntoLive(
   const nextRoutes = live.routes.map((r) => ({
     ...r,
     aircraftTypes: [...r.aircraftTypes],
+    registrations: r.registrations ? [...r.registrations] : [],
   }));
   const liveRouteIdSet = new Set(live.routes.map(getRouteIdentityKey));
   const liveRouteSigSet = new Set(live.routes.map(getRouteContentSignature));
@@ -1081,7 +1094,11 @@ export function mergeNewItemsIntoLive(
     const sig = getRouteContentSignature(r);
     // Only add routes that are genuinely new (not already an existing live sector)
     if (!liveRouteIdSet.has(idKey) && !liveRouteSigSet.has(sig)) {
-      const copy = { ...r, aircraftTypes: [...r.aircraftTypes] };
+      const copy = {
+        ...r,
+        aircraftTypes: [...r.aircraftTypes],
+        registrations: r.registrations ? [...r.registrations] : [],
+      };
       nextRoutes.push(copy);
       liveRouteIdSet.add(idKey);
       liveRouteSigSet.add(sig);

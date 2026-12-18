@@ -1,9 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Trash2, X } from 'lucide-react';
+import { Plane, Trash2, X } from 'lucide-react';
 import {
   Airport,
   CONTINENTS,
   DEFAULT_ROUTE_COLOR,
+  FleetAircraft,
   RouteSector,
   SANDBOX_COLOR_PRESETS,
 } from '../types/network';
@@ -17,6 +18,11 @@ import {
   parseAircraftList,
   parseRegistrationList,
 } from '../utils/networkUtils';
+import {
+  collectKnownRouteGroups,
+  collectKnownRouteTypes,
+  resolveFleetForRoute,
+} from '../utils/fleetUtils';
 
 export type SandboxSelection =
   | { kind: 'new-airport'; lat: number; lon: number; continent: string }
@@ -27,6 +33,7 @@ interface SandboxItemPanelProps {
   selection: SandboxSelection | null;
   sandboxAirports: Airport[];
   sandboxRoutes: RouteSector[];
+  fleetAircraft?: FleetAircraft[];
   liveCounts: Map<string, number>;
   sandboxCounts: Map<string, number>;
   addedAirportIcaos: Set<string>;
@@ -47,6 +54,7 @@ export function SandboxItemPanel({
   selection,
   sandboxAirports,
   sandboxRoutes,
+  fleetAircraft = [],
   liveCounts,
   sandboxCounts,
   addedAirportIcaos,
@@ -80,6 +88,7 @@ export function SandboxItemPanel({
   const [aircraft, setAircraft] = useState('A320neo');
   const [registrations, setRegistrations] = useState('');
   const [routeType, setRouteType] = useState('Proposed');
+  const [routeGroup, setRouteGroup] = useState('');
   const [color, setColor] = useState(DEFAULT_ROUTE_COLOR);
   const [routeActive, setRouteActive] = useState<'true' | 'false'>('true');
   const [cargoHopping, setCargoHopping] = useState(false);
@@ -97,6 +106,44 @@ export function SandboxItemPanel({
       ),
     [sandboxAirports],
   );
+
+  const knownRouteGroups = useMemo(
+    () => collectKnownRouteGroups(sandboxRoutes, fleetAircraft),
+    [sandboxRoutes, fleetAircraft],
+  );
+
+  const knownRouteTypes = useMemo(
+    () => collectKnownRouteTypes(sandboxRoutes, fleetAircraft),
+    [sandboxRoutes, fleetAircraft],
+  );
+
+  const routeFleetResolution = useMemo(() => {
+    const preview: RouteSector = {
+      origin: origin || 'XXXX',
+      dest: dest || 'YYYY',
+      aircraftTypes: parseAircraftList(aircraft),
+      registrations: parseRegistrationList(registrations),
+      type: routeType.trim() || 'Scheduled',
+      routeGroup: routeGroup.trim() || undefined,
+      color,
+      active: routeActive === 'true',
+      cargoHopping,
+      remarks: routeRemarks,
+    };
+    return resolveFleetForRoute(preview, fleetAircraft);
+  }, [
+    origin,
+    dest,
+    aircraft,
+    registrations,
+    routeType,
+    routeGroup,
+    color,
+    routeActive,
+    cargoHopping,
+    routeRemarks,
+    fleetAircraft,
+  ]);
 
   useEffect(() => {
     setError('');
@@ -131,6 +178,7 @@ export function SandboxItemPanel({
         setAircraft(r.aircraftTypes.join(', '));
         setRegistrations((r.registrations ?? []).join(', '));
         setRouteType(r.type || 'Scheduled');
+        setRouteGroup(r.routeGroup || '');
         setColor(r.color || DEFAULT_ROUTE_COLOR);
         setRouteActive(r.active === false ? 'false' : 'true');
         setCargoHopping(Boolean(r.cargoHopping));
@@ -514,22 +562,35 @@ export function SandboxItemPanel({
       setError('Origin and destination must be different airports.');
       return;
     }
-    const list = parseAircraftList(aircraft);
-    if (!list.length) {
-      setError('Enter at least one aircraft type.');
+    const trimmedType = routeType.trim().slice(0, 40) || 'Scheduled';
+    const trimmedGroup = routeGroup.trim().slice(0, 48);
+    const manualAircraft = parseAircraftList(aircraft);
+    const manualRegistrations = parseRegistrationList(registrations);
+
+    const candidate: RouteSector = {
+      origin,
+      dest,
+      aircraftTypes: manualAircraft,
+      registrations: manualRegistrations,
+      type: trimmedType,
+      ...(trimmedGroup ? { routeGroup: trimmedGroup } : {}),
+      color: isValidHexColor(color) ? color : DEFAULT_ROUTE_COLOR,
+      active: routeActive === 'true',
+      cargoHopping,
+      remarks: routeRemarks.trim().slice(0, 300),
+    };
+
+    const resolved = resolveFleetForRoute(candidate, fleetAircraft);
+    if (resolved.source === 'legacy' && !manualAircraft.length) {
+      setError('No fleet aircraft match yet — enter at least one legacy aircraft type.');
       return;
     }
+
     onSaveRoute(
       {
-        origin,
-        dest,
-        aircraftTypes: list,
-        registrations: parseRegistrationList(registrations),
-        type: routeType.trim().slice(0, 40) || 'Scheduled',
-        color: isValidHexColor(color) ? color : DEFAULT_ROUTE_COLOR,
-        active: routeActive === 'true',
-        cargoHopping,
-        remarks: routeRemarks.trim().slice(0, 300),
+        ...candidate,
+        aircraftTypes: resolved.source === 'legacy' ? manualAircraft : resolved.aircraftTypes,
+        registrations: resolved.source === 'legacy' ? manualRegistrations : resolved.registrations,
       },
       selection.routeIndex,
     );
@@ -654,32 +715,16 @@ export function SandboxItemPanel({
           </select>
         </div>
 
-        <div className="col-span-2 space-y-1">
-          <label className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
-            Aircraft (comma-separated)
-          </label>
-          <input
-            type="text"
-            required
-            value={aircraft}
-            onChange={(e) => setAircraft(e.target.value)}
-            placeholder="A320neo, B787-9"
-            className="h-8.5 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--ink)] focus:border-amber-500"
-          />
-        </div>
-
-        <div className="col-span-2 space-y-1">
-          <label className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
-            Registration (comma-separated)
-          </label>
-          <input
-            type="text"
-            value={registrations}
-            onChange={(e) => setRegistrations(e.target.value)}
-            placeholder="D-AALN, OE-LBA"
-            className="h-8.5 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--ink)] focus:border-amber-500"
-          />
-        </div>
+        <datalist id="sb-rt-types-list">
+          {knownRouteTypes.map((t) => (
+            <option key={t} value={t} />
+          ))}
+        </datalist>
+        <datalist id="sb-rt-groups-list">
+          {knownRouteGroups.map((g) => (
+            <option key={g} value={g} />
+          ))}
+        </datalist>
 
         <div className="space-y-1">
           <label className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
@@ -688,6 +733,7 @@ export function SandboxItemPanel({
           <input
             type="text"
             required
+            list="sb-rt-types-list"
             value={routeType}
             onChange={(e) => setRouteType(e.target.value)}
             placeholder="Scheduled"
@@ -696,6 +742,108 @@ export function SandboxItemPanel({
         </div>
 
         <div className="space-y-1">
+          <label className="block font-mono text-[10px] font-semibold uppercase text-violet-700 dark:text-violet-400">
+            Route Group
+          </label>
+          <div className="relative">
+            <input
+              type="text"
+              list="sb-rt-groups-list"
+              value={routeGroup}
+              onChange={(e) => setRouteGroup(e.target.value)}
+              placeholder="Internal (optional)"
+              className="h-8.5 w-full rounded border border-violet-500/45 bg-[var(--surface)] px-2.5 pr-6 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-violet-600"
+            />
+            {routeGroup && (
+              <button
+                type="button"
+                onClick={() => setRouteGroup('')}
+                aria-label="Clear Route Group"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 text-[var(--ink-muted)] hover:text-[var(--ink)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Live Fleet Auto Resolution or Legacy Manual Fallback */}
+        {routeFleetResolution.source !== 'legacy' ? (
+          <div
+            className={`col-span-2 rounded border px-2.5 py-2 space-y-1 ${
+              routeFleetResolution.source === 'group'
+                ? 'border-violet-500/35 bg-violet-500/8'
+                : 'border-emerald-500/35 bg-emerald-500/8'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className={`inline-flex items-center gap-1 font-mono text-[10px] font-bold uppercase ${
+                  routeFleetResolution.source === 'group'
+                    ? 'text-violet-700 dark:text-violet-400'
+                    : 'text-emerald-700 dark:text-emerald-400'
+                }`}
+              >
+                <Plane className="h-3 w-3" />
+                <span>
+                  Fleet Auto ·{' '}
+                  {routeFleetResolution.source === 'group' ? 'Group' : 'Type'}
+                </span>
+              </span>
+              <span className="font-mono text-[10px] text-[var(--ink-muted)] tabular-nums">
+                {routeFleetResolution.matchedAircraft.length} aircraft
+              </span>
+            </div>
+            <div
+              className="font-mono text-[10.5px] text-[var(--ink)] truncate"
+              title={routeFleetResolution.aircraftTypes.join(', ')}
+            >
+              {routeFleetResolution.aircraftTypes.join(', ')}
+            </div>
+            <div
+              className="font-mono text-[10px] text-[var(--ink-muted)] truncate"
+              title={routeFleetResolution.registrations.join(', ')}
+            >
+              Regs: {routeFleetResolution.registrations.join(', ')}
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="col-span-2 rounded border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 font-mono text-[10px] text-amber-800 dark:text-amber-300">
+              {routeFleetResolution.unmatchedGroup
+                ? `Legacy · No aircraft assigned to group "${routeFleetResolution.unmatchedGroup}" yet.`
+                : `Legacy · No fleet aircraft assigned to "${routeType.trim() || 'Scheduled'}" yet.`}
+            </div>
+            <div className="col-span-2 space-y-1">
+              <label className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
+                Legacy Aircraft (comma-separated)
+              </label>
+              <input
+                type="text"
+                required
+                value={aircraft}
+                onChange={(e) => setAircraft(e.target.value)}
+                placeholder="Airbus A320neo, Douglas MD-11"
+                className="h-8.5 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--ink)] focus:border-amber-500"
+              />
+            </div>
+
+            <div className="col-span-2 space-y-1">
+              <label className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
+                Legacy Registration (comma-separated)
+              </label>
+              <input
+                type="text"
+                value={registrations}
+                onChange={(e) => setRegistrations(e.target.value)}
+                placeholder="NFUHZD, N9V4V1"
+                className="h-8.5 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--ink)] focus:border-amber-500"
+              />
+            </div>
+          </>
+        )}
+
+        <div className="col-span-2 space-y-1">
           <label className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]">
             Color
           </label>

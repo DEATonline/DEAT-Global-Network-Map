@@ -27,6 +27,7 @@ export interface RouteSector {
   aircraftTypes: string[];
   registrations?: string[];
   type: string;
+  routeGroup?: string;
   remarks: string;
   color: string;
   active?: boolean;
@@ -133,6 +134,8 @@ export interface FleetAircraft {
   aircraftType: string;
   simbriefAirframe: string;
   category: string;
+  assignedRouteTypes: string[];
+  assignedRouteGroups: string[];
 }
 
 export interface FleetAircraftLiveState {
