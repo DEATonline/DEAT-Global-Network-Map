@@ -162,6 +162,11 @@ export function NetworkEditorModal({
   const [rtSortDir, setRtSortDir] = useState<'asc' | 'desc'>('asc');
   const [selectedRouteIndices, setSelectedRouteIndices] = useState<Set<number>>(new Set());
   const [bulkGroupInput, setBulkGroupInput] = useState('');
+  const [bulkGroupClear, setBulkGroupClear] = useState(false);
+  const [bulkTypeInput, setBulkTypeInput] = useState('');
+  const [bulkColor, setBulkColor] = useState<string | null>(null);
+  const [bulkCargoHop, setBulkCargoHop] = useState<'keep' | 'on' | 'off'>('keep');
+  const [bulkStatus, setBulkStatus] = useState<'keep' | 'active' | 'inactive'>('keep');
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -576,16 +581,11 @@ export function NetworkEditorModal({
     };
 
     const resolved = resolveFleetForRoute(candidate, fleetAircraft);
-    if (resolved.source === 'legacy' && !manualAircraft.length) {
-      setFormError(
-        'No fleet aircraft match this Route Group / Type yet — specify at least one legacy aircraft type.',
-      );
-      return;
-    }
+    const fallbackAircraft = manualAircraft.length ? manualAircraft : ['A320neo'];
 
     const entry: RouteSector = {
       ...candidate,
-      aircraftTypes: resolved.source === 'legacy' ? manualAircraft : resolved.aircraftTypes,
+      aircraftTypes: resolved.source === 'legacy' ? fallbackAircraft : resolved.aircraftTypes,
       registrations: resolved.source === 'legacy' ? manualRegistrations : resolved.registrations,
     };
 
@@ -685,9 +685,33 @@ export function NetworkEditorModal({
     });
   };
 
-  const handleBulkSetRouteGroup = (rawGroup: string | null) => {
-    if (selectedRouteIndices.size === 0) return;
-    const trimmed = rawGroup ? rawGroup.trim().slice(0, 48) : '';
+  const resetBulkEditControls = () => {
+    setBulkGroupInput('');
+    setBulkGroupClear(false);
+    setBulkTypeInput('');
+    setBulkColor(null);
+    setBulkCargoHop('keep');
+    setBulkStatus('keep');
+  };
+
+  const hasBulkEdits =
+    bulkGroupClear ||
+    Boolean(bulkGroupInput.trim()) ||
+    Boolean(bulkTypeInput.trim()) ||
+    bulkColor !== null ||
+    bulkCargoHop !== 'keep' ||
+    bulkStatus !== 'keep';
+
+  const handleBulkApplyChanges = () => {
+    if (selectedRouteIndices.size === 0 || !hasBulkEdits) return;
+
+    const trimmedGroup = bulkGroupInput.trim().slice(0, 48);
+    const trimmedType = bulkTypeInput.trim().slice(0, 40);
+    const applyGroup = bulkGroupClear || Boolean(trimmedGroup);
+    const applyType = Boolean(trimmedType);
+    const applyColor = bulkColor !== null && isValidHexColor(bulkColor);
+    const applyCargoHop = bulkCargoHop !== 'keep';
+    const applyStatus = bulkStatus !== 'keep';
     const count = selectedRouteIndices.size;
 
     onUpdateDraft((prev) => ({
@@ -695,31 +719,59 @@ export function NetworkEditorModal({
       routes: prev.routes.map((r, idx) => {
         if (!selectedRouteIndices.has(idx)) return r;
         const updated: RouteSector = { ...r };
-        if (trimmed) updated.routeGroup = trimmed;
-        else delete updated.routeGroup;
 
-        const resolved = resolveFleetForRoute(updated, fleetAircraft);
-        if (resolved.source !== 'legacy') {
-          return {
-            ...updated,
-            aircraftTypes: resolved.aircraftTypes,
-            registrations: resolved.registrations,
-          };
+        if (applyGroup) {
+          if (bulkGroupClear) delete updated.routeGroup;
+          else updated.routeGroup = trimmedGroup;
+        }
+        if (applyType) {
+          updated.type = trimmedType;
+        }
+        if (applyColor && bulkColor) {
+          updated.color = bulkColor;
+        }
+        if (applyCargoHop) {
+          updated.cargoHopping = bulkCargoHop === 'on';
+        }
+        if (applyStatus) {
+          updated.active = bulkStatus === 'active';
+        }
+
+        if (applyGroup || applyType) {
+          const resolved = resolveFleetForRoute(updated, fleetAircraft);
+          if (resolved.source !== 'legacy') {
+            return {
+              ...updated,
+              aircraftTypes: resolved.aircraftTypes,
+              registrations: resolved.registrations,
+            };
+          }
         }
         return updated;
       }),
     }));
 
     if (editingRouteIdx !== null && selectedRouteIndices.has(editingRouteIdx)) {
-      setRtRouteGroup(trimmed);
+      if (applyGroup) setRtRouteGroup(bulkGroupClear ? '' : trimmedGroup);
+      if (applyType) setRtType(trimmedType);
+      if (applyColor && bulkColor) setRtColor(bulkColor);
+      if (applyCargoHop) setRtCargoHopping(bulkCargoHop === 'on');
+      if (applyStatus) setRtActive(bulkStatus === 'active' ? 'true' : 'false');
     }
+
+    const changedLabels: string[] = [];
+    if (applyGroup) changedLabels.push(bulkGroupClear ? 'cleared Group' : `Group "${trimmedGroup}"`);
+    if (applyType) changedLabels.push(`Type "${trimmedType}"`);
+    if (applyColor) changedLabels.push('Colour');
+    if (applyCargoHop) changedLabels.push(`Cargo Hop ${bulkCargoHop === 'on' ? 'On' : 'Off'}`);
+    if (applyStatus) changedLabels.push(bulkStatus === 'active' ? 'Active' : 'Inactive');
+
     setSelectedRouteIndices(new Set());
-    if (trimmed) {
-      setBulkGroupInput('');
-      onNotify('success', `Assigned ${count} route${count === 1 ? '' : 's'} to group "${trimmed}".`);
-    } else {
-      onNotify('info', `Cleared Route Group from ${count} route${count === 1 ? '' : 's'}.`);
-    }
+    resetBulkEditControls();
+    onNotify(
+      'success',
+      `Updated ${count} route${count === 1 ? '' : 's'}: ${changedLabels.join(', ')}.`,
+    );
   };
 
   const toggleAirportSort = (field: AirportSortField) => {
@@ -1520,7 +1572,7 @@ export function NetworkEditorModal({
                 </div>
 
                 {/* Live Fleet Assignment Resolution Preview */}
-                {formFleetResolution.source !== 'legacy' ? (
+                {formFleetResolution.source !== 'legacy' && (
                   <div
                     className={`col-span-2 sm:col-span-4 rounded border px-2.5 py-2 space-y-1 ${
                       formFleetResolution.source === 'group'
@@ -1567,54 +1619,6 @@ export function NetworkEditorModal({
                       </div>
                     </div>
                   </div>
-                ) : (
-                  <>
-                    <div className="col-span-2 sm:col-span-4 flex items-center justify-between gap-2 rounded border border-amber-500/30 bg-amber-500/8 px-2.5 py-1.5 font-mono text-[10.5px] text-amber-800 dark:text-amber-300">
-                      <span>
-                        {formFleetResolution.unmatchedGroup
-                          ? `Legacy Fallback · No aircraft assigned to group "${formFleetResolution.unmatchedGroup}" yet.`
-                          : `Legacy Fallback · No fleet aircraft assigned to "${rtType.trim() || 'Scheduled'}" yet.`}
-                      </span>
-                      <span className="hidden sm:inline text-[10px] text-[var(--ink-muted)]">
-                        Assign in Aircraft Editor to automate
-                      </span>
-                    </div>
-
-                    <div className="col-span-2 space-y-1">
-                      <label
-                        htmlFor="ed-rt-aircraft"
-                        className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]"
-                      >
-                        Legacy Aircraft (comma-separated)
-                      </label>
-                      <input
-                        id="ed-rt-aircraft"
-                        type="text"
-                        required
-                        value={rtAircraft}
-                        onChange={(e) => setRtAircraft(e.target.value)}
-                        placeholder="e.g. Airbus A320neo, Douglas MD-11"
-                        className="h-9 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--ink)] focus:border-[#EE1C25]"
-                      />
-                    </div>
-
-                    <div className="col-span-2 space-y-1">
-                      <label
-                        htmlFor="ed-rt-registrations"
-                        className="block font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)]"
-                      >
-                        Legacy Registration (comma-separated)
-                      </label>
-                      <input
-                        id="ed-rt-registrations"
-                        type="text"
-                        value={rtRegistrations}
-                        onChange={(e) => setRtRegistrations(e.target.value)}
-                        placeholder="e.g. NFUHZD, N9V4V1"
-                        className="h-9 w-full rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--ink)] focus:border-[#EE1C25]"
-                      />
-                    </div>
-                  </>
                 )}
 
                 <div className="space-y-1">
@@ -1749,46 +1753,189 @@ export function NetworkEditorModal({
                 </select>
               </div>
 
-              {/* Bulk Route Group Assignment Toolbar */}
+              {/* Bulk Route Editor Toolbar */}
               {selectedRouteIndices.size > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-violet-500/40 bg-violet-500/10 px-2.5 py-2 shrink-0">
-                  <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold text-violet-700 dark:text-violet-300">
-                    <Tags className="h-3.5 w-3.5" />
-                    <span>
-                      {selectedRouteIndices.size} route{selectedRouteIndices.size === 1 ? '' : 's'} selected
-                    </span>
+                <div className="rounded border border-violet-500/40 bg-violet-500/10 p-2.5 space-y-2 shrink-0">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold text-violet-700 dark:text-violet-300">
+                      <Tags className="h-3.5 w-3.5" />
+                      <span>
+                        Bulk edit {selectedRouteIndices.size} route
+                        {selectedRouteIndices.size === 1 ? '' : 's'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!hasBulkEdits}
+                        onClick={handleBulkApplyChanges}
+                        className="h-7 rounded bg-violet-600 px-3 font-mono text-[10.5px] font-semibold text-white hover:bg-violet-700 disabled:opacity-45 transition-colors"
+                      >
+                        Apply Changes
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedRouteIndices(new Set());
+                          resetBulkEditControls();
+                        }}
+                        className="h-7 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[10.5px] text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <input
-                      type="text"
-                      list="ed-rt-groups-list"
-                      value={bulkGroupInput}
-                      onChange={(e) => setBulkGroupInput(e.target.value)}
-                      placeholder="Set Route Group..."
-                      className="h-7 w-40 rounded border border-violet-500/40 bg-[var(--surface)] px-2 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-violet-600"
-                    />
-                    <button
-                      type="button"
-                      disabled={!bulkGroupInput.trim()}
-                      onClick={() => handleBulkSetRouteGroup(bulkGroupInput)}
-                      className="h-7 rounded bg-violet-600 px-2.5 font-mono text-[10.5px] font-semibold text-white hover:bg-violet-700 disabled:opacity-45"
-                    >
-                      Apply Group
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleBulkSetRouteGroup(null)}
-                      className="h-7 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[10.5px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)]"
-                    >
-                      Clear Group
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedRouteIndices(new Set())}
-                      className="h-7 rounded px-1.5 font-mono text-[10.5px] text-[var(--ink-muted)] hover:text-[var(--ink)]"
-                    >
-                      Cancel
-                    </button>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    {/* Bulk Group */}
+                    <div className="space-y-0.5">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="bulk-rt-group"
+                          className="font-mono text-[9.5px] font-semibold uppercase text-[var(--ink-muted)]"
+                        >
+                          Group
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setBulkGroupClear((prev) => {
+                              const next = !prev;
+                              if (next) setBulkGroupInput('');
+                              return next;
+                            });
+                          }}
+                          className={`font-mono text-[9.5px] font-semibold hover:underline ${
+                            bulkGroupClear
+                              ? 'text-[#EE1C25]'
+                              : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                          }`}
+                        >
+                          {bulkGroupClear ? 'Will clear' : 'Clear'}
+                        </button>
+                      </div>
+                      <input
+                        id="bulk-rt-group"
+                        type="text"
+                        list="ed-rt-groups-list"
+                        disabled={bulkGroupClear}
+                        value={bulkGroupInput}
+                        onChange={(e) => setBulkGroupInput(e.target.value)}
+                        placeholder={bulkGroupClear ? 'Clearing group...' : 'Unchanged'}
+                        className="h-7 w-full rounded border border-violet-500/40 bg-[var(--surface)] px-2 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-violet-600 disabled:opacity-55"
+                      />
+                    </div>
+
+                    {/* Bulk Type */}
+                    <div className="space-y-0.5">
+                      <label
+                        htmlFor="bulk-rt-type"
+                        className="block font-mono text-[9.5px] font-semibold uppercase text-[var(--ink-muted)]"
+                      >
+                        Type
+                      </label>
+                      <input
+                        id="bulk-rt-type"
+                        type="text"
+                        list="ed-rt-types-list"
+                        value={bulkTypeInput}
+                        onChange={(e) => setBulkTypeInput(e.target.value)}
+                        placeholder="Unchanged"
+                        className="h-7 w-full rounded border border-violet-500/40 bg-[var(--surface)] px-2 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-violet-600"
+                      />
+                    </div>
+
+                    {/* Bulk Colour */}
+                    <div className="space-y-0.5">
+                      <div className="flex items-center justify-between">
+                        <label
+                          htmlFor="bulk-rt-color"
+                          className="font-mono text-[9.5px] font-semibold uppercase text-[var(--ink-muted)]"
+                        >
+                          Colour
+                        </label>
+                        {bulkColor && (
+                          <button
+                            type="button"
+                            onClick={() => setBulkColor(null)}
+                            className="font-mono text-[9.5px] text-[var(--ink-muted)] hover:text-[var(--ink)] hover:underline"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex h-7 items-center gap-1 rounded border border-violet-500/40 bg-[var(--surface)] px-1.5">
+                        <input
+                          id="bulk-rt-color"
+                          type="color"
+                          value={bulkColor ?? DEFAULT_ROUTE_COLOR}
+                          onChange={(e) => setBulkColor(e.target.value)}
+                          title={bulkColor ? `Selected: ${bulkColor}` : 'Pick a colour to apply'}
+                          className={`h-5 w-5 cursor-pointer rounded border border-[var(--border-strong)] bg-transparent p-0 shrink-0 ${
+                            bulkColor ? 'opacity-100' : 'opacity-45'
+                          }`}
+                        />
+                        <div className="flex items-center gap-1">
+                          {SANDBOX_COLOR_PRESETS.slice(0, 4).map((p) => (
+                            <button
+                              key={p.hex}
+                              type="button"
+                              onClick={() => setBulkColor(p.hex)}
+                              title={`Set colour: ${p.label}`}
+                              aria-label={`Bulk set route colour ${p.label}`}
+                              className={`h-3.5 w-3.5 rounded-sm border transition-transform ${
+                                bulkColor?.toLowerCase() === p.hex.toLowerCase()
+                                  ? 'scale-110 border-[var(--ink)] ring-1 ring-[var(--ink)]'
+                                  : 'border-black/20 hover:scale-105'
+                              }`}
+                              style={{ backgroundColor: p.hex }}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Bulk Cargo Hop */}
+                    <div className="space-y-0.5">
+                      <label
+                        htmlFor="bulk-rt-cargo"
+                        className="block font-mono text-[9.5px] font-semibold uppercase text-[var(--ink-muted)]"
+                      >
+                        Cargo Hop
+                      </label>
+                      <select
+                        id="bulk-rt-cargo"
+                        value={bulkCargoHop}
+                        onChange={(e) => setBulkCargoHop(e.target.value as 'keep' | 'on' | 'off')}
+                        className="h-7 w-full rounded border border-violet-500/40 bg-[var(--surface)] px-1.5 text-xs text-[var(--ink)] focus:border-violet-600"
+                      >
+                        <option value="keep">Unchanged</option>
+                        <option value="on">On</option>
+                        <option value="off">Off</option>
+                      </select>
+                    </div>
+
+                    {/* Bulk Status */}
+                    <div className="space-y-0.5">
+                      <label
+                        htmlFor="bulk-rt-status"
+                        className="block font-mono text-[9.5px] font-semibold uppercase text-[var(--ink-muted)]"
+                      >
+                        Status
+                      </label>
+                      <select
+                        id="bulk-rt-status"
+                        value={bulkStatus}
+                        onChange={(e) =>
+                          setBulkStatus(e.target.value as 'keep' | 'active' | 'inactive')
+                        }
+                        className="h-7 w-full rounded border border-violet-500/40 bg-[var(--surface)] px-1.5 text-xs text-[var(--ink)] focus:border-violet-600"
+                      >
+                        <option value="keep">Unchanged</option>
+                        <option value="active">Active</option>
+                        <option value="inactive">Inactive</option>
+                      </select>
+                    </div>
                   </div>
                 </div>
               )}
