@@ -20,6 +20,7 @@ import {
   BackupDocument,
   DEFAULT_ROUTE_COLOR,
   FilterState,
+  FleetAircraftLiveState,
   FleetData,
   FleetDocument,
   NetworkData,
@@ -82,6 +83,11 @@ import {
   subscribeStagingLock,
   subscribeStagingState,
 } from './services/firebaseService';
+import {
+  fetchDeatFleetFromLoader,
+  isOnDeatLoaderOrigin,
+  onDeatLoaderStateChange,
+} from './services/deatLoaderService';
 import {
   IndexedRouteItem,
   NetworkMap,
@@ -282,6 +288,11 @@ export default function App() {
   const [fleetPermissionError, setFleetPermissionError] = useState(false);
   const [fleetPublishing, setFleetPublishing] = useState(false);
 
+  // Live Pilops fleet telemetry (strictly in-memory via DEAT Loader; powers parked aircraft map indicators)
+  const [fleetLiveStates, setFleetLiveStates] = useState<FleetAircraftLiveState[]>([]);
+  const [fleetLiveRefreshedAt, setFleetLiveRefreshedAt] = useState<number | null>(null);
+  const lastAutoLiveFetchRef = useRef<number>(0);
+
   // Theme state
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -337,6 +348,72 @@ export default function App() {
     }, 650);
     return () => window.clearTimeout(timer);
   }, []);
+
+  // Silently fetch live Pilops aircraft positions from DEAT Loader (on deatonline.github.io)
+  useEffect(() => {
+    let cancelled = false;
+
+    const pullLiveFleet = async (force: boolean) => {
+      if (!isOnDeatLoaderOrigin()) return;
+      lastAutoLiveFetchRef.current = Date.now();
+      try {
+        const res = await fetchDeatFleetFromLoader({ force, timeoutMs: 3500 });
+        if (cancelled) return;
+        if (res.connected && res.inDeatAirline && !res.error) {
+          setFleetLiveStates(res.liveStates);
+          setFleetLiveRefreshedAt(res.fetchedAt ?? Date.now());
+        }
+      } catch {
+        // Silent background fetch; ignore when extension is absent or offline
+      }
+    };
+
+    pullLiveFleet(false);
+
+    const unsubscribe = onDeatLoaderStateChange((state) => {
+      if (state.connected) {
+        pullLiveFleet(false);
+      } else {
+        setFleetLiveStates([]);
+        setFleetLiveRefreshedAt(null);
+      }
+    });
+
+    const handleWindowFocus = () => {
+      if (Date.now() - lastAutoLiveFetchRef.current >= 60_000) {
+        pullLiveFleet(false);
+      }
+    };
+    window.addEventListener('focus', handleWindowFocus);
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+      window.removeEventListener('focus', handleWindowFocus);
+    };
+  }, []);
+
+  const handleFleetLiveStatesChange = useCallback(
+    (states: FleetAircraftLiveState[], fetchedAt: number) => {
+      setFleetLiveStates(states);
+      setFleetLiveRefreshedAt(fetchedAt);
+      lastAutoLiveFetchRef.current = Date.now();
+    },
+    [],
+  );
+
+  // Count not-in-use aircraft currently located at each airport ICAO
+  const idleAircraftCountByAirport = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const live of fleetLiveStates) {
+      const loc = live.currentLocation?.trim().toUpperCase();
+      if (!loc) continue;
+      const status = (live.status || '').trim().toUpperCase();
+      if (status === 'IN_USE' || status === 'IN_FLIGHT') continue;
+      counts.set(loc, (counts.get(loc) ?? 0) + 1);
+    }
+    return counts;
+  }, [fleetLiveStates]);
 
   const handleCloseDiscordModal = useCallback(() => {
     setDiscordModalOpen(false);
@@ -2792,6 +2869,7 @@ export default function App() {
         showAirportCounts={Boolean(isAdminUnlocked && adminOverlays.showAirportCounts)}
         airportCounts={activeAirportCounts}
         liveAirportCounts={liveAirportCounts}
+        idleAircraftCountByAirport={idleAircraftCountByAirport}
         sandboxMode={sandboxMode}
         sandboxTool={sandboxTool}
         sandboxPendingOrigin={sandboxPendingOrigin}
@@ -3372,6 +3450,9 @@ export default function App() {
           lastUpdatedAt={fleetDoc?.updatedAt ?? null}
           lastUpdatedByEmail={fleetDoc?.updatedByEmail ?? null}
           pilopsFetchedAt={fleetDraftFetchedAt}
+          sharedLiveStates={fleetLiveStates}
+          sharedLiveRefreshedAt={fleetLiveRefreshedAt}
+          onLiveStatesChange={handleFleetLiveStatesChange}
           onUpdateDraft={handleUpdateFleetDraft}
           onUndo={handleFleetUndo}
           onRedo={handleFleetRedo}

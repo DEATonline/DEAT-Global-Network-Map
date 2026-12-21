@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Search,
   Tags,
+  Trash2,
   Undo2,
   Upload,
   X,
@@ -141,6 +142,8 @@ export function NetworkEditorModal({
   const [apSearch, setApSearch] = useState('');
   const [apSortField, setApSortField] = useState<AirportSortField | null>('city');
   const [apSortDir, setApSortDir] = useState<'asc' | 'desc'>('asc');
+  const [selectedAirportIcaos, setSelectedAirportIcaos] = useState<Set<string>>(new Set());
+  const [confirmBulkDeleteAirports, setConfirmBulkDeleteAirports] = useState(false);
 
   // Route form state
   const [editingRouteIdx, setEditingRouteIdx] = useState<number | null>(null);
@@ -161,6 +164,7 @@ export function NetworkEditorModal({
   const [rtSortField, setRtSortField] = useState<RouteSortField | null>('origin');
   const [rtSortDir, setRtSortDir] = useState<'asc' | 'desc'>('asc');
   const [selectedRouteIndices, setSelectedRouteIndices] = useState<Set<number>>(new Set());
+  const [confirmBulkDeleteRoutes, setConfirmBulkDeleteRoutes] = useState(false);
   const [bulkGroupInput, setBulkGroupInput] = useState('');
   const [bulkGroupClear, setBulkGroupClear] = useState(false);
   const [bulkTypeInput, setBulkTypeInput] = useState('');
@@ -180,6 +184,25 @@ export function NetworkEditorModal({
       return next.size === prev.size ? prev : next;
     });
   }, [draft.routes.length]);
+
+  useEffect(() => {
+    const validIcaos = new Set(draft.airports.map((a) => a.icao));
+    setSelectedAirportIcaos((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set<string>();
+      prev.forEach((icao) => {
+        if (validIcaos.has(icao)) next.add(icao);
+      });
+      return next.size === prev.size ? prev : next;
+    });
+  }, [draft.airports]);
+
+  useEffect(() => {
+    if (!open) {
+      setConfirmBulkDeleteAirports(false);
+      setConfirmBulkDeleteRoutes(false);
+    }
+  }, [open]);
 
   // Populate coordinates picked from the map
   useEffect(() => {
@@ -431,6 +454,17 @@ export function NetworkEditorModal({
     return filtered;
   }, [draft.routes, fleetAircraft, airportMap, rtSearch, rtGroupFilter, rtSortField, rtSortDir]);
 
+  const selectedAirportLinkedRoutesCount = useMemo(() => {
+    if (selectedAirportIcaos.size === 0) return 0;
+    let count = 0;
+    for (const r of draft.routes) {
+      if (selectedAirportIcaos.has(r.origin) || selectedAirportIcaos.has(r.dest)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [draft.routes, selectedAirportIcaos]);
+
   if (!open) return null;
 
   const resetAirportForm = () => {
@@ -533,7 +567,72 @@ export function NetworkEditorModal({
       airports: prev.airports.filter((a) => a.icao !== icao),
       routes: prev.routes.filter((r) => r.origin !== icao && r.dest !== icao),
     }));
+    setSelectedAirportIcaos((prev) => {
+      if (!prev.has(icao)) return prev;
+      const next = new Set(prev);
+      next.delete(icao);
+      return next;
+    });
     if (editingAirportIcao === icao) resetAirportForm();
+  };
+
+  const toggleSelectAirport = (icao: string) => {
+    setConfirmBulkDeleteAirports(false);
+    setSelectedAirportIcaos((prev) => {
+      const next = new Set(prev);
+      if (next.has(icao)) next.delete(icao);
+      else next.add(icao);
+      return next;
+    });
+  };
+
+  const allVisibleAirportsSelected =
+    filteredSortedAirports.length > 0 &&
+    filteredSortedAirports.every((a) => selectedAirportIcaos.has(a.icao));
+
+  const toggleSelectAllVisibleAirports = () => {
+    setConfirmBulkDeleteAirports(false);
+    setSelectedAirportIcaos((prev) => {
+      const next = new Set(prev);
+      if (allVisibleAirportsSelected) {
+        filteredSortedAirports.forEach((a) => next.delete(a.icao));
+      } else {
+        filteredSortedAirports.forEach((a) => next.add(a.icao));
+      }
+      return next;
+    });
+  };
+
+  const handleBulkDeleteAirports = () => {
+    if (selectedAirportIcaos.size === 0) return;
+    const toDelete = new Set(selectedAirportIcaos);
+    const airportCount = toDelete.size;
+    const linkedRoutes = selectedAirportLinkedRoutesCount;
+
+    onUpdateDraft((prev) => ({
+      airports: prev.airports.filter((a) => !toDelete.has(a.icao)),
+      routes: prev.routes.filter((r) => !toDelete.has(r.origin) && !toDelete.has(r.dest)),
+    }));
+
+    if (editingAirportIcao && toDelete.has(editingAirportIcao)) {
+      resetAirportForm();
+    }
+    if (linkedRoutes > 0) {
+      setSelectedRouteIndices(new Set());
+      setConfirmBulkDeleteRoutes(false);
+      resetRouteForm();
+    }
+
+    setSelectedAirportIcaos(new Set());
+    setConfirmBulkDeleteAirports(false);
+    onNotify(
+      'info',
+      `Deleted ${airportCount} airport${airportCount === 1 ? '' : 's'}${
+        linkedRoutes > 0
+          ? ` and ${linkedRoutes} linked route${linkedRoutes === 1 ? '' : 's'}`
+          : ''
+      }.`,
+    );
   };
 
   const handleSelectAirportRow = (ap: Airport) => {
@@ -661,6 +760,7 @@ export function NetworkEditorModal({
   };
 
   const toggleSelectRoute = (origIdx: number) => {
+    setConfirmBulkDeleteRoutes(false);
     setSelectedRouteIndices((prev) => {
       const next = new Set(prev);
       if (next.has(origIdx)) next.delete(origIdx);
@@ -674,6 +774,7 @@ export function NetworkEditorModal({
     filteredSortedRoutes.every(({ origIdx }) => selectedRouteIndices.has(origIdx));
 
   const toggleSelectAllVisibleRoutes = () => {
+    setConfirmBulkDeleteRoutes(false);
     setSelectedRouteIndices((prev) => {
       const next = new Set(prev);
       if (allVisibleSelected) {
@@ -692,6 +793,36 @@ export function NetworkEditorModal({
     setBulkColor(null);
     setBulkCargoHop('keep');
     setBulkStatus('keep');
+    setConfirmBulkDeleteRoutes(false);
+  };
+
+  const handleBulkDeleteRoutes = () => {
+    if (selectedRouteIndices.size === 0) return;
+    const toDelete = new Set(selectedRouteIndices);
+    const count = toDelete.size;
+
+    onUpdateDraft((prev) => ({
+      ...prev,
+      routes: prev.routes.filter((_, idx) => !toDelete.has(idx)),
+    }));
+
+    if (editingRouteIdx !== null) {
+      if (toDelete.has(editingRouteIdx)) {
+        resetRouteForm();
+      } else {
+        let removedBefore = 0;
+        toDelete.forEach((idx) => {
+          if (idx < editingRouteIdx) removedBefore += 1;
+        });
+        if (removedBefore > 0) {
+          setEditingRouteIdx(editingRouteIdx - removedBefore);
+        }
+      }
+    }
+
+    setSelectedRouteIndices(new Set());
+    resetBulkEditControls();
+    onNotify('info', `Deleted ${count} route${count === 1 ? '' : 's'} from draft.`);
   };
 
   const hasBulkEdits =
@@ -1250,11 +1381,70 @@ export function NetworkEditorModal({
                 />
               </div>
 
+              {/* Bulk Airport Delete Bar */}
+              {selectedAirportIcaos.size > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-red-500/35 bg-red-500/[0.07] px-2.5 py-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] font-semibold text-[var(--ink)]">
+                    <span>
+                      {selectedAirportIcaos.size} airport
+                      {selectedAirportIcaos.size === 1 ? '' : 's'} selected
+                    </span>
+                    {selectedAirportLinkedRoutesCount > 0 && (
+                      <span className="font-normal text-[var(--err)]">
+                        · {selectedAirportLinkedRoutesCount} linked route
+                        {selectedAirportLinkedRoutesCount === 1 ? '' : 's'} will also be removed
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {confirmBulkDeleteAirports ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleBulkDeleteAirports}
+                          className="inline-flex h-7 items-center gap-1 rounded bg-[#EE1C25] px-2.5 font-mono text-[10.5px] font-semibold text-white hover:bg-[#cc121a] whitespace-nowrap"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>Confirm Delete ({selectedAirportIcaos.size})</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBulkDeleteAirports(false)}
+                          className="h-7 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[10.5px] text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+                        >
+                          Keep
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmBulkDeleteAirports(true)}
+                        className="inline-flex h-7 items-center gap-1 rounded border border-red-500/45 bg-[var(--surface)] px-2.5 font-mono text-[10.5px] font-semibold text-[var(--err)] hover:bg-red-500/10 whitespace-nowrap"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>Delete Selected</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedAirportIcaos(new Set());
+                        setConfirmBulkDeleteAirports(false);
+                      }}
+                      className="h-7 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[10.5px] text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Airport Table */}
               <div className="flex-1 min-h-[160px] overflow-y-auto overflow-x-auto rounded border border-[var(--border)]">
-                <table className="w-full min-w-[540px] sm:min-w-0 table-fixed border-collapse text-xs">
+                <table className="w-full min-w-[568px] sm:min-w-0 table-fixed border-collapse text-xs">
                   <colgroup>
-                    <col className="w-[23%]" />
+                    <col className="w-[28px]" />
+                    <col className="w-[22%]" />
                     <col className="w-[50px]" />
                     <col className="w-[15%]" />
                     <col className="w-[62px]" />
@@ -1265,6 +1455,15 @@ export function NetworkEditorModal({
                   </colgroup>
                   <thead className="sticky top-0 z-10 bg-[var(--surface-alt)]">
                     <tr className="border-b border-[var(--border)]">
+                      <th className="px-1.5 py-2 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allVisibleAirportsSelected}
+                          onChange={toggleSelectAllVisibleAirports}
+                          aria-label="Select all visible airports"
+                          className="h-3.5 w-3.5 accent-[#EE1C25] cursor-pointer"
+                        />
+                      </th>
                       {(
                         [
                           ['city', 'City'],
@@ -1314,7 +1513,7 @@ export function NetworkEditorModal({
                     {filteredSortedAirports.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={8}
+                          colSpan={9}
                           className="px-3 py-6 text-center text-xs text-[var(--ink-muted)]"
                         >
                           {draft.airports.length === 0
@@ -1325,6 +1524,7 @@ export function NetworkEditorModal({
                     ) : (
                       filteredSortedAirports.map((a) => {
                         const isEditing = editingAirportIcao === a.icao;
+                        const isChecked = selectedAirportIcaos.has(a.icao);
                         const cityName = formatCityName(a.city);
                         const connCount = activeConnectionCounts.get(a.icao) || 0;
                         return (
@@ -1334,9 +1534,23 @@ export function NetworkEditorModal({
                             className={`cursor-pointer transition-colors ${
                               isEditing
                                 ? 'bg-red-500/8 dark:bg-red-500/15'
-                                : 'hover:bg-[var(--surface-alt)]'
+                                : isChecked
+                                  ? 'bg-red-500/[0.06]'
+                                  : 'hover:bg-[var(--surface-alt)]'
                             }`}
                           >
+                            <td
+                              className="px-1.5 py-1.5 text-center"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={isChecked}
+                                onChange={() => toggleSelectAirport(a.icao)}
+                                aria-label={`Select ${cityName} (${a.icao})`}
+                                className="h-3.5 w-3.5 accent-[#EE1C25] cursor-pointer"
+                              />
+                            </td>
                             <td
                               className="px-1.5 py-1.5 font-semibold text-[var(--ink)] truncate"
                               title={cityName}
@@ -1764,7 +1978,7 @@ export function NetworkEditorModal({
                         {selectedRouteIndices.size === 1 ? '' : 's'}
                       </span>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         disabled={!hasBulkEdits}
@@ -1773,6 +1987,34 @@ export function NetworkEditorModal({
                       >
                         Apply Changes
                       </button>
+                      {confirmBulkDeleteRoutes ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={handleBulkDeleteRoutes}
+                            className="inline-flex h-7 items-center gap-1 rounded bg-[#EE1C25] px-2.5 font-mono text-[10.5px] font-semibold text-white hover:bg-[#cc121a] whitespace-nowrap"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>Confirm Delete ({selectedRouteIndices.size})</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmBulkDeleteRoutes(false)}
+                            className="h-7 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[10.5px] text-[var(--ink-secondary)] hover:text-[var(--ink)]"
+                          >
+                            Keep
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBulkDeleteRoutes(true)}
+                          className="inline-flex h-7 items-center gap-1 rounded border border-red-500/45 bg-[var(--surface)] px-2.5 font-mono text-[10.5px] font-semibold text-[var(--err)] hover:bg-red-500/10 whitespace-nowrap"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>Delete ({selectedRouteIndices.size})</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {

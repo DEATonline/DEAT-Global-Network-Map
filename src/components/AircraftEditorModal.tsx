@@ -18,6 +18,7 @@ import {
   RotateCcw,
   Search,
   Tag,
+  Trash2,
   Undo2,
   Upload,
   X,
@@ -85,6 +86,9 @@ interface AircraftEditorModalProps {
   lastUpdatedAt: string | null;
   lastUpdatedByEmail: string | null;
   pilopsFetchedAt: number | null;
+  sharedLiveStates?: FleetAircraftLiveState[];
+  sharedLiveRefreshedAt?: number | null;
+  onLiveStatesChange?: (states: FleetAircraftLiveState[], fetchedAt: number) => void;
   onUpdateDraft: (updater: (prev: FleetData) => FleetData, fetchedAt?: number | null) => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -159,6 +163,9 @@ export function AircraftEditorModal({
   lastUpdatedAt,
   lastUpdatedByEmail,
   pilopsFetchedAt,
+  sharedLiveStates,
+  sharedLiveRefreshedAt,
+  onLiveStatesChange,
   onUpdateDraft,
   onUndo,
   onRedo,
@@ -189,15 +196,20 @@ export function AircraftEditorModal({
   const [newGroupInput, setNewGroupInput] = useState('');
   const [formError, setFormError] = useState('');
 
-  // Multi-select Bulk Assignment state
+  // Multi-select Bulk Assignment & Bulk Delete state
   const [selectedIndices, setSelectedIndices] = useState<Set<number>>(new Set());
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   const [bulkGroupValue, setBulkGroupValue] = useState('');
   const [bulkTypeValue, setBulkTypeValue] = useState('');
   const [syncRoutesOnPublish, setSyncRoutesOnPublish] = useState(true);
 
   // Dynamic Live Pilops Telemetry (kept strictly in memory — never saved to Firebase)
-  const [liveStates, setLiveStates] = useState<FleetAircraftLiveState[]>([]);
-  const [liveRefreshedAt, setLiveRefreshedAt] = useState<number | null>(null);
+  const [liveStates, setLiveStates] = useState<FleetAircraftLiveState[]>(
+    () => sharedLiveStates ?? [],
+  );
+  const [liveRefreshedAt, setLiveRefreshedAt] = useState<number | null>(
+    () => sharedLiveRefreshedAt ?? null,
+  );
   const [liveRefreshing, setLiveRefreshing] = useState(false);
   const [rosterImporting, setRosterImporting] = useState(false);
   const [untrackedPilopsCount, setUntrackedPilopsCount] = useState(0);
@@ -220,6 +232,13 @@ export function AircraftEditorModal({
   draftRef.current = draft;
 
   const isStaging = workspace === 'staging';
+
+  useEffect(() => {
+    if (sharedLiveStates && sharedLiveStates.length > 0) {
+      setLiveStates(sharedLiveStates);
+      if (sharedLiveRefreshedAt) setLiveRefreshedAt(sharedLiveRefreshedAt);
+    }
+  }, [sharedLiveStates, sharedLiveRefreshedAt]);
 
   const knownRouteGroups = useMemo(
     () => collectKnownRouteGroups(workspaceRoutes, draft.aircrafts),
@@ -244,8 +263,10 @@ export function AircraftEditorModal({
 
   const applyLiveStates = useCallback(
     (incomingLive: FleetAircraftLiveState[], fetchedAt: number | null) => {
+      const ts = fetchedAt ?? Date.now();
       setLiveStates(incomingLive);
-      setLiveRefreshedAt(fetchedAt ?? Date.now());
+      setLiveRefreshedAt(ts);
+      onLiveStatesChange?.(incomingLive, ts);
       const incomingRoster: FleetAircraft[] = incomingLive.map((item) => ({
         id: item.id,
         registration: item.registration,
@@ -258,7 +279,7 @@ export function AircraftEditorModal({
       const diff = diffFleetRosterImport(draftRef.current.aircrafts, incomingRoster);
       setUntrackedPilopsCount(diff.newAircraft.length);
     },
-    [],
+    [onLiveStatesChange],
   );
 
   useEffect(() => {
@@ -405,6 +426,7 @@ export function AircraftEditorModal({
     setPendingImport(null);
     setConfirmDiscardOnClose(false);
     setSelectedIndices(new Set());
+    setConfirmBulkDelete(false);
     setSyncRoutesOnPublish(true);
     if (isOnDeatLoaderOrigin()) {
       runLiveRefresh({ force: false, silent: true });
@@ -757,8 +779,9 @@ export function AircraftEditorModal({
     }
   };
 
-  // Multi-select & Bulk Assignment handlers
+  // Multi-select, Bulk Assignment & Bulk Delete handlers
   const handleToggleSelectAllFiltered = () => {
+    setConfirmBulkDelete(false);
     if (allFilteredSelected) {
       setSelectedIndices((prev) => {
         const next = new Set(prev);
@@ -775,12 +798,41 @@ export function AircraftEditorModal({
   };
 
   const handleToggleRowCheckbox = (origIdx: number) => {
+    setConfirmBulkDelete(false);
     setSelectedIndices((prev) => {
       const next = new Set(prev);
       if (next.has(origIdx)) next.delete(origIdx);
       else next.add(origIdx);
       return next;
     });
+  };
+
+  const handleBulkDeleteAircraft = () => {
+    if (selectedIndices.size === 0) return;
+    const toDelete = new Set(selectedIndices);
+    const count = toDelete.size;
+
+    onUpdateDraft((prev) => ({
+      aircrafts: prev.aircrafts.filter((_, idx) => !toDelete.has(idx)),
+    }));
+
+    if (editingIndex !== null) {
+      if (toDelete.has(editingIndex)) {
+        resetForm();
+      } else {
+        let removedBefore = 0;
+        toDelete.forEach((idx) => {
+          if (idx < editingIndex) removedBefore += 1;
+        });
+        if (removedBefore > 0) {
+          setEditingIndex(editingIndex - removedBefore);
+        }
+      }
+    }
+
+    setSelectedIndices(new Set());
+    setConfirmBulkDelete(false);
+    onNotify('info', `Removed ${count} aircraft from roster draft.`);
   };
 
   const handleBulkModifyAssignment = (
@@ -1309,8 +1361,8 @@ export function AircraftEditorModal({
             <div className="space-y-3 self-start">
               <section className="flex flex-col rounded border border-[var(--border)] bg-[var(--surface-alt)]/50 p-3.5 space-y-3">
                 <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] pb-2">
-                  <div>
-                    <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-[var(--ink)]">
+                  <div className="min-w-0">
+                    <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-[var(--ink)] truncate">
                       {editingIndex !== null
                         ? `Edit ${acRegistration || 'Aircraft'}`
                         : 'Add Roster Aircraft'}
@@ -1323,7 +1375,7 @@ export function AircraftEditorModal({
                     <button
                       type="button"
                       onClick={resetForm}
-                      className="font-mono text-[10.5px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)]"
+                      className="font-mono text-[10.5px] font-medium text-[var(--ink-muted)] hover:text-[var(--ink)] shrink-0"
                     >
                       + New
                     </button>
@@ -1787,13 +1839,47 @@ export function AircraftEditorModal({
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={() => setSelectedIndices(new Set())}
-                    className="ml-auto font-mono text-[10.5px] text-[var(--ink-muted)] hover:text-[var(--ink)]"
-                  >
-                    Clear selection
-                  </button>
+                  <div className="ml-auto flex items-center gap-2">
+                    {confirmBulkDelete ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={handleBulkDeleteAircraft}
+                          className="inline-flex h-7 items-center gap-1 rounded bg-[#EE1C25] px-2.5 font-mono text-[10.5px] font-semibold text-white hover:bg-[#cc121a] whitespace-nowrap"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>Confirm Delete ({selectedIndices.size})</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmBulkDelete(false)}
+                          className="h-7 rounded border border-[var(--border-strong)] bg-[var(--surface)] px-2 font-mono text-[10.5px] text-[var(--ink-secondary)] hover:text-[var(--ink)] whitespace-nowrap"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmBulkDelete(true)}
+                        className="inline-flex h-7 items-center gap-1 rounded border border-red-500/45 bg-[var(--surface)] px-2 font-mono text-[10.5px] font-semibold text-[var(--err)] hover:bg-red-500/10 whitespace-nowrap"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>Delete Selected</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedIndices(new Set());
+                        setConfirmBulkDelete(false);
+                      }}
+                      className="font-mono text-[10.5px] text-[var(--ink-muted)] hover:text-[var(--ink)] whitespace-nowrap"
+                    >
+                      Clear selection
+                    </button>
+                  </div>
                 </div>
               )}
 

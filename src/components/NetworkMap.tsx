@@ -59,6 +59,7 @@ interface NetworkMapProps {
   showAirportCounts: boolean;
   airportCounts: Map<string, number>;
   liveAirportCounts: Map<string, number>;
+  idleAircraftCountByAirport?: Map<string, number>;
   sandboxMode: boolean;
   sandboxTool: SandboxTool;
   sandboxPendingOrigin: string | null;
@@ -335,6 +336,7 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
     showAirportCounts,
     airportCounts,
     liveAirportCounts,
+    idleAircraftCountByAirport,
     sandboxMode,
     sandboxTool,
     sandboxPendingOrigin,
@@ -853,8 +855,10 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
       const showIcao = isHub || isFocus || k >= 2.1;
       const cityDisplay = formatCityName(airport.city);
       const fontSize = isHub || isFocus ? 13 : 11.5;
+      const hasIdleAircraft = (idleAircraftCountByAirport?.get(airport.icao) ?? 0) > 0;
+      const idleIconExtraW = hasIdleAircraft ? fontSize + 3.5 : 0;
       const textW = Math.max(
-        estimateTextWidth(cityDisplay, fontSize) + 8,
+        estimateTextWidth(cityDisplay, fontSize) + idleIconExtraW + 8,
         showIcao ? airport.icao.length * 6.4 + 6 : 0,
       );
       const boxH = showIcao ? 24 : 15;
@@ -996,6 +1000,7 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
     showAirportCounts,
     addedAirportIcaos,
     modifiedAirportIcaos,
+    idleAircraftCountByAirport,
   ]);
 
   useEffect(() => {
@@ -1418,6 +1423,14 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
               const showIcao = showLabel && (airport.isHub || isFocus || isConnectedPeer || k >= 2.1);
               const cityDisplay = formatCityName(airport.city);
               const labelFontSize = airport.isHub || isFocus ? 13 : 11.5;
+              const idleAircraftCount = idleAircraftCountByAirport?.get(airport.icao) ?? 0;
+              const hasIdleAircraft = idleAircraftCount > 0;
+              const idleIconSize = labelFontSize;
+              const idleIconGap = 3.5;
+              const estCityW = estimateTextWidth(cityDisplay, labelFontSize);
+              const cityRowTotalW = hasIdleAircraft
+                ? estCityW + idleIconGap + idleIconSize
+                : estCityW;
 
               const outerR = isFocus
                 ? 7.4
@@ -1433,10 +1446,7 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
 
               // Center-anchored label block translated smoothly via CSS transform (zero anchor-flip jump)
               const labelHalfW =
-                Math.max(
-                  estimateTextWidth(cityDisplay, labelFontSize),
-                  showIcao ? airport.icao.length * 6.2 : 0,
-                ) / 2;
+                Math.max(cityRowTotalW, showIcao ? airport.icao.length * 6.2 : 0) / 2;
               const sideOffset = outerR + 6 + labelHalfW;
               const labelTx =
                 effectiveLabelPos === 'right'
@@ -1484,7 +1494,11 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
                   style={{ opacity: isUnconnectedDimmed ? 0.22 : 1 }}
                   tabIndex={isCoordinatePickMode ? -1 : 0}
                   role="button"
-                  aria-label={`${cityDisplay} (${airport.icao})${airport.isHub ? ', Hub' : ''}`}
+                  aria-label={`${cityDisplay} (${airport.icao})${airport.isHub ? ', Hub' : ''}${
+                    hasIdleAircraft
+                      ? `, ${idleAircraftCount} available aircraft`
+                      : ''
+                  }`}
                   onMouseEnter={() => {
                     if (!isCoordinatePickMode) setHoveredAirportIcao(airport.icao);
                   }}
@@ -1591,30 +1605,72 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
                       opacity: showLabel ? 1 : 0,
                     }}
                   >
-                    <text
-                      className="map-label-city"
-                      textAnchor="middle"
-                      x={0}
-                      y={0}
-                      fontSize={`${labelFontSize}px`}
-                      stroke={labelHalo}
-                      strokeWidth="3.2px"
-                      fill={
-                        isPendingOrigin
-                          ? '#d97706'
-                          : isSelected
-                            ? darkMode
-                              ? '#f8fafc'
-                              : '#12161f'
-                            : airport.active === false
-                              ? '#94a3b8'
-                              : isSandboxAdded
-                                ? '#15803d'
-                                : '#EE1C25'
+                    {(() => {
+                      const cityFillColor = isPendingOrigin
+                        ? '#d97706'
+                        : isSelected
+                          ? darkMode
+                            ? '#f8fafc'
+                            : '#12161f'
+                          : airport.active === false
+                            ? '#94a3b8'
+                            : isSandboxAdded
+                              ? '#15803d'
+                              : '#EE1C25';
+
+                      if (!hasIdleAircraft) {
+                        return (
+                          <text
+                            className="map-label-city"
+                            textAnchor="middle"
+                            x={0}
+                            y={0}
+                            fontSize={`${labelFontSize}px`}
+                            stroke={labelHalo}
+                            strokeWidth="3.2px"
+                            fill={cityFillColor}
+                          >
+                            {cityDisplay}
+                          </text>
+                        );
                       }
-                    >
-                      {cityDisplay}
-                    </text>
+
+                      const textEndX = (estCityW - idleIconGap - idleIconSize) / 2;
+                      const iconLeftX = textEndX + idleIconGap;
+                      const iconTopY = -labelFontSize * 0.84;
+                      const iconScale = idleIconSize / 24;
+                      const iconStrokeW = 2.8 / iconScale;
+
+                      return (
+                        <>
+                          <text
+                            className="map-label-city"
+                            textAnchor="end"
+                            x={textEndX}
+                            y={0}
+                            fontSize={`${labelFontSize}px`}
+                            stroke={labelHalo}
+                            strokeWidth="3.2px"
+                            fill={cityFillColor}
+                          >
+                            {cityDisplay}
+                          </text>
+                          <g
+                            transform={`translate(${iconLeftX.toFixed(2)}, ${iconTopY.toFixed(2)}) scale(${iconScale.toFixed(4)})`}
+                          >
+                            <path
+                              d="M21 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z"
+                              transform="rotate(45 12 12)"
+                              fill={cityFillColor}
+                              stroke={labelHalo}
+                              strokeWidth={iconStrokeW}
+                              strokeLinejoin="round"
+                              style={{ paintOrder: 'stroke' }}
+                            />
+                          </g>
+                        </>
+                      );
+                    })()}
 
                     <text
                       className="map-label-icao"
