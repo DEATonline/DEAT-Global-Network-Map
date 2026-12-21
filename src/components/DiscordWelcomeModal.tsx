@@ -1,7 +1,7 @@
 import React, { useEffect } from 'react';
 import { ArrowUpRight, X } from 'lucide-react';
 
-export const DISCORD_INVITE_URL = 'https://discord.gg/PRfDqVh5m';
+export const DISCORD_INVITE_URL = 'https://discord.gg/3QsPAgnGv';
 
 interface DiscordWelcomeModalProps {
   open: boolean;
