@@ -1,4 +1,5 @@
 import {
+  DEFAULT_ROUTE_COLOR,
   FleetAircraft,
   FleetAircraftLiveState,
   FleetData,
@@ -687,5 +688,74 @@ export function getAircraftShortName(
 
   const cleanReg = (registration ?? '').trim().toUpperCase();
   return cleanReg.slice(0, 8) || 'ACFT';
+}
+
+function normalizeHexColor(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed.toUpperCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const [, r, g, b] = trimmed;
+    return `#${r}${r}${g}${g}${b}${b}`.toUpperCase();
+  }
+  return null;
+}
+
+function pickMostFrequentColor(counts: Map<string, number>): string | null {
+  let bestColor: string | null = null;
+  let bestCount = 0;
+  for (const [hex, cnt] of counts.entries()) {
+    if (cnt > bestCount) {
+      bestColor = hex;
+      bestCount = cnt;
+    }
+  }
+  return bestColor;
+}
+
+/**
+ * Resolves the dominant assigned route colour for an aircraft.
+ * Priority: Route Group matches > Route Type matches (routes without a group) > exact registration matches on routes.
+ * Within the winning tier, prefers active routes (and falls back to DEFAULT_ROUTE_COLOR if unassigned).
+ */
+export function resolveRouteColorForAircraft(
+  aircraft: Pick<FleetAircraft, 'assignedRouteGroups' | 'assignedRouteTypes' | 'registration'>,
+  routes: RouteSector[],
+  fallbackColor: string = DEFAULT_ROUTE_COLOR,
+): string {
+  const groupCounts = new Map<string, number>();
+  const typeCounts = new Map<string, number>();
+  const regCounts = new Map<string, number>();
+  const regNorm = (aircraft.registration ?? '').trim().toUpperCase();
+
+  for (const route of routes) {
+    if (route.active === false) continue;
+    const hex = normalizeHexColor(route.color);
+    if (!hex) continue;
+
+    const group = (route.routeGroup ?? '').trim();
+    if (group) {
+      if (listIncludesIgnoreCase(aircraft.assignedRouteGroups, group)) {
+        groupCounts.set(hex, (groupCounts.get(hex) ?? 0) + 1);
+      }
+    } else if (listIncludesIgnoreCase(aircraft.assignedRouteTypes, route.type)) {
+      typeCounts.set(hex, (typeCounts.get(hex) ?? 0) + 1);
+    }
+
+    if (
+      regNorm &&
+      Array.isArray(route.registrations) &&
+      route.registrations.some((r) => r.trim().toUpperCase() === regNorm)
+    ) {
+      regCounts.set(hex, (regCounts.get(hex) ?? 0) + 1);
+    }
+  }
+
+  return (
+    pickMostFrequentColor(groupCounts) ??
+    pickMostFrequentColor(typeCounts) ??
+    pickMostFrequentColor(regCounts) ??
+    fallbackColor
+  );
 }
 

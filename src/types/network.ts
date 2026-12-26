@@ -157,6 +157,7 @@ export interface ParkedAircraftBadge {
   registration: string;
   shortName: string;
   aircraftType: string;
+  color: string;
 }
 
 export interface FleetData {

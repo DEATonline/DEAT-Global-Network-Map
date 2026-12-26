@@ -56,6 +56,7 @@ import {
   cloneFleetData,
   getAircraftShortName,
   resolveFleetForRoute,
+  resolveRouteColorForAircraft,
   sanitizeFleetPayload,
 } from './utils/fleetUtils';
 import {
@@ -411,64 +412,6 @@ export default function App() {
     [],
   );
 
-  // Collect not-in-use aircraft (with short names) currently located at each airport ICAO
-  const parkedAircraftByAirport = useMemo(() => {
-    const byId = new Map<string, FleetAircraft>();
-    const byReg = new Map<string, FleetAircraft>();
-
-    const registerRoster = (list?: FleetAircraft[]) => {
-      if (!list) return;
-      for (const ac of list) {
-        if (ac.id && !ac.id.startsWith('manual-')) byId.set(ac.id, ac);
-        if (ac.registration) byReg.set(ac.registration.trim().toUpperCase(), ac);
-      }
-    };
-
-    // Saved roster first, then admin draft, then live Pilops roster for freshest type/airframe info
-    registerRoster(fleetDoc?.data.aircrafts);
-    registerRoster(fleetDraft.aircrafts);
-    registerRoster(fleetLoaderAircrafts);
-
-    const map = new Map<string, ParkedAircraftBadge[]>();
-    for (const live of fleetLiveStates) {
-      const loc = live.currentLocation?.trim().toUpperCase();
-      if (!loc) continue;
-      const status = (live.status || '').trim().toUpperCase();
-      if (status === 'IN_USE' || status === 'IN_FLIGHT') continue;
-
-      const meta =
-        (live.id ? byId.get(live.id) : undefined) ??
-        (live.registration ? byReg.get(live.registration.trim().toUpperCase()) : undefined);
-
-      const shortName = getAircraftShortName(
-        meta?.aircraftType,
-        meta?.simbriefAirframe,
-        live.registration,
-      );
-
-      const entry: ParkedAircraftBadge = {
-        id: live.id || live.registration,
-        registration: live.registration,
-        shortName,
-        aircraftType: meta?.aircraftType || '',
-      };
-
-      const existing = map.get(loc);
-      if (existing) existing.push(entry);
-      else map.set(loc, [entry]);
-    }
-
-    map.forEach((list) => {
-      list.sort(
-        (a, b) =>
-          a.shortName.localeCompare(b.shortName) ||
-          a.registration.localeCompare(b.registration),
-      );
-    });
-
-    return map;
-  }, [fleetLiveStates, fleetLoaderAircrafts, fleetDoc?.data.aircrafts, fleetDraft.aircrafts]);
-
   const handleCloseDiscordModal = useCallback(() => {
     setDiscordModalOpen(false);
     try {
@@ -806,6 +749,89 @@ export default function App() {
 
   // Active working dataset for map & search (sandboxNetwork when in Edit Mode, else workspace baseline)
   const activeDataset = sandboxMode ? sandboxNetwork : workspaceBaselineData;
+
+  // Collect not-in-use aircraft (with short names & assigned route colour) located at each airport ICAO
+  const parkedAircraftByAirport = useMemo(() => {
+    const rosterById = new Map<string, FleetAircraft>();
+    const rosterByReg = new Map<string, FleetAircraft>();
+    const loaderById = new Map<string, FleetAircraft>();
+    const loaderByReg = new Map<string, FleetAircraft>();
+
+    const registerInto = (
+      list: FleetAircraft[] | undefined,
+      idMap: Map<string, FleetAircraft>,
+      regMap: Map<string, FleetAircraft>,
+    ) => {
+      if (!list) return;
+      for (const ac of list) {
+        if (ac.id && !ac.id.startsWith('manual-')) idMap.set(ac.id, ac);
+        if (ac.registration) regMap.set(ac.registration.trim().toUpperCase(), ac);
+      }
+    };
+
+    // Route group/type assignments come from Firebase roster / admin draft
+    registerInto(fleetDoc?.data.aircrafts, rosterById, rosterByReg);
+    registerInto(fleetDraft.aircrafts, rosterById, rosterByReg);
+    // Fresh aircraftType & simbriefAirframe come from live Pilops loader data
+    registerInto(fleetLoaderAircrafts, loaderById, loaderByReg);
+
+    const map = new Map<string, ParkedAircraftBadge[]>();
+    for (const live of fleetLiveStates) {
+      const loc = live.currentLocation?.trim().toUpperCase();
+      if (!loc) continue;
+      const status = (live.status || '').trim().toUpperCase();
+      if (status === 'IN_USE' || status === 'IN_FLIGHT') continue;
+
+      const regUpper = live.registration?.trim().toUpperCase() || '';
+      const rosterMeta =
+        (live.id ? rosterById.get(live.id) : undefined) ??
+        (regUpper ? rosterByReg.get(regUpper) : undefined);
+      const loaderMeta =
+        (live.id ? loaderById.get(live.id) : undefined) ??
+        (regUpper ? loaderByReg.get(regUpper) : undefined);
+
+      const aircraftType = loaderMeta?.aircraftType || rosterMeta?.aircraftType || '';
+      const simbriefAirframe = loaderMeta?.simbriefAirframe || rosterMeta?.simbriefAirframe || '';
+      const shortName = getAircraftShortName(aircraftType, simbriefAirframe, live.registration);
+      const color = resolveRouteColorForAircraft(
+        {
+          registration: live.registration,
+          assignedRouteGroups: rosterMeta?.assignedRouteGroups ?? [],
+          assignedRouteTypes: rosterMeta?.assignedRouteTypes ?? [],
+        },
+        activeDataset.routes,
+        DEFAULT_ROUTE_COLOR,
+      );
+
+      const entry: ParkedAircraftBadge = {
+        id: live.id || live.registration,
+        registration: live.registration,
+        shortName,
+        aircraftType,
+        color,
+      };
+
+      const existing = map.get(loc);
+      if (existing) existing.push(entry);
+      else map.set(loc, [entry]);
+    }
+
+    map.forEach((list) => {
+      list.sort(
+        (a, b) =>
+          a.shortName.localeCompare(b.shortName) ||
+          a.registration.localeCompare(b.registration),
+      );
+    });
+
+    return map;
+  }, [
+    fleetLiveStates,
+    fleetLoaderAircrafts,
+    fleetDoc?.data.aircrafts,
+    fleetDraft.aircrafts,
+    activeDataset.routes,
+  ]);
 
   // Workspace Baseline vs. Edit Mode Diff & Add-Only Preview
   const sandboxDiff = useMemo(
