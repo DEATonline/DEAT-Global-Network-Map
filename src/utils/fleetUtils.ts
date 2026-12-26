@@ -231,6 +231,49 @@ export function sanitizeFleetLiveState(raw: unknown): FleetAircraftLiveState | n
   ].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
   const activeCallsign = rawCallsign ? rawCallsign.trim().toUpperCase().slice(0, 20) : '';
 
+  const pickPersonName = (...values: unknown[]): string => {
+    for (const val of values) {
+      if (typeof val === 'string') {
+        const clean = val.trim().replace(/\s+/g, ' ').slice(0, 48);
+        if (clean) return clean;
+      } else if (val && typeof val === 'object') {
+        const nested = val as Record<string, unknown>;
+        const direct = pickPersonName(
+          nested.displayName,
+          nested.fullName,
+          nested.name,
+          nested.username,
+          nested.callsign,
+        );
+        if (direct) return direct;
+        const first = typeof nested.firstName === 'string' ? nested.firstName.trim() : '';
+        const last = typeof nested.lastName === 'string' ? nested.lastName.trim() : '';
+        const combined = `${first} ${last}`.trim().slice(0, 48);
+        if (combined) return combined;
+      }
+    }
+    return '';
+  };
+
+  const activePilot = pickPersonName(
+    flightObj?.pilotName,
+    flightObj?.pilot,
+    flightObj?.userName,
+    flightObj?.username,
+    flightObj?.user,
+    flightObj?.captain,
+    flightObj?.bookedBy,
+    obj.activePilot,
+    obj.pilotName,
+    obj.pilot,
+    obj.bookedBy,
+    obj.usedBy,
+    obj.assignedTo,
+    obj.currentUser,
+    obj.activeUser,
+    obj.user,
+  );
+
   return {
     id,
     registration,
@@ -246,6 +289,7 @@ export function sanitizeFleetLiveState(raw: unknown): FleetAircraftLiveState | n
     ...(activeRouteOrigin ? { activeRouteOrigin } : {}),
     ...(activeRouteDest ? { activeRouteDest } : {}),
     ...(activeCallsign ? { activeCallsign } : {}),
+    ...(activePilot ? { activePilot } : {}),
   };
 }
 

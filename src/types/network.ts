@@ -153,6 +153,7 @@ export interface FleetAircraftLiveState {
   activeRouteOrigin?: string;
   activeRouteDest?: string;
   activeCallsign?: string;
+  activePilot?: string;
 }
 
 export interface ParkedAircraftBadge {
@@ -176,6 +177,7 @@ export interface LiveFleetListItem {
   activeRouteOrigin?: string;
   activeRouteDest?: string;
   activeCallsign?: string;
+  activePilot?: string;
 }
 
 export interface FleetData {

@@ -71,22 +71,29 @@ export function FleetLivePanel({
         </div>
 
         {item.isInUse && (
-          <div className="mt-0.5 flex items-center justify-between gap-2 pl-5 font-mono text-[10px]">
-            {hasRoute ? (
-              <span className="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-400 tabular-nums truncate">
-                <span>{item.activeRouteOrigin}</span>
-                <ArrowRight className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                <span>{item.activeRouteDest}</span>
-              </span>
-            ) : (
-              <span className="font-medium text-amber-700 dark:text-amber-400">
-                In use
-              </span>
-            )}
-            {item.activeCallsign && (
-              <span className="text-[var(--ink-muted)] shrink-0 tabular-nums">
-                {item.activeCallsign}
-              </span>
+          <div className="mt-0.5 space-y-0.5 pl-5 font-mono text-[10px]">
+            <div className="flex items-center justify-between gap-2">
+              {hasRoute ? (
+                <span className="inline-flex items-center gap-1 font-semibold text-amber-700 dark:text-amber-400 tabular-nums truncate">
+                  <span>{item.activeRouteOrigin}</span>
+                  <ArrowRight className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                  <span>{item.activeRouteDest}</span>
+                </span>
+              ) : (
+                <span className="font-medium text-amber-700 dark:text-amber-400">
+                  In use
+                </span>
+              )}
+              {item.activeCallsign && (
+                <span className="text-[var(--ink-muted)] shrink-0 tabular-nums">
+                  {item.activeCallsign}
+                </span>
+              )}
+            </div>
+            {item.activePilot && (
+              <div className="font-sans text-[10.5px] font-medium text-[var(--ink-secondary)] truncate">
+                {item.activePilot}
+              </div>
             )}
           </div>
         )}

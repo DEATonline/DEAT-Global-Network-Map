@@ -820,6 +820,7 @@ export default function App() {
         ...(live.activeRouteOrigin ? { activeRouteOrigin: live.activeRouteOrigin } : {}),
         ...(live.activeRouteDest ? { activeRouteDest: live.activeRouteDest } : {}),
         ...(live.activeCallsign ? { activeCallsign: live.activeCallsign } : {}),
+        ...(live.activePilot ? { activePilot: live.activePilot } : {}),
       };
       allItems.push(item);
 
