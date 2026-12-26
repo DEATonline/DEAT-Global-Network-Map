@@ -59,21 +59,21 @@ export function DeatLoaderPopup({ hidden = false, onOpenLoaderGuide }: DeatLoade
   return (
     <nav
       aria-label="DEAT quick links"
-      className="fixed top-[74px] left-4 sm:top-[84px] sm:left-7 z-20 flex flex-col items-start gap-2.5"
+      className="fixed top-[74px] right-4 sm:top-[84px] sm:right-7 z-20 flex flex-col items-end gap-2.5"
     >
       {QUICK_LINKS.map((item) => {
         const sharedClassName = `group inline-flex h-11 items-center overflow-hidden rounded-full text-white ring-1 ring-inset ${item.ringClass} ${item.bgClass} ${item.shadowClass} transition-[background-color,transform,box-shadow] duration-200 ease-out active:scale-[0.97] motion-reduce:transition-none cursor-pointer`;
         const innerContent = (
           <>
-            <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center">
-              {item.icon}
-            </span>
             <span className="grid grid-cols-[0fr] group-hover:grid-cols-[1fr] group-focus-visible:grid-cols-[1fr] transition-[grid-template-columns] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none">
               <span className="overflow-hidden">
-                <span className="block pr-4 text-xs font-bold tracking-tight whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity duration-150 motion-reduce:transition-none">
+                <span className="block pl-4 text-xs font-bold tracking-tight whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity duration-150 motion-reduce:transition-none">
                   {item.label}
                 </span>
               </span>
+            </span>
+            <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center">
+              {item.icon}
             </span>
           </>
         );

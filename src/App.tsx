@@ -24,6 +24,7 @@ import {
   FleetAircraftLiveState,
   FleetData,
   FleetDocument,
+  LiveFleetListItem,
   NetworkData,
   NetworkSaveSlot,
   ParkedAircraftBadge,
@@ -101,6 +102,7 @@ import {
 import { TopBar } from './components/TopBar';
 import { InspectorPanel } from './components/InspectorPanel';
 import { DeatLoaderPopup } from './components/DeatLoaderPopup';
+import { FleetLivePanel } from './components/FleetLivePanel';
 import { SandboxBar } from './components/SandboxBar';
 import { SandboxItemPanel, SandboxSelection } from './components/SandboxItemPanel';
 import { PublishSandboxModal, PublishStrategy } from './components/PublishSandboxModal';
@@ -292,10 +294,11 @@ export default function App() {
   const [fleetPermissionError, setFleetPermissionError] = useState(false);
   const [fleetPublishing, setFleetPublishing] = useState(false);
 
-  // Live Pilops fleet telemetry (strictly in-memory via DEAT Loader; powers parked aircraft map indicators)
+  // Live Pilops fleet telemetry (strictly in-memory via DEAT Loader; powers parked aircraft map indicators & live fleet panel)
   const [fleetLiveStates, setFleetLiveStates] = useState<FleetAircraftLiveState[]>([]);
   const [fleetLoaderAircrafts, setFleetLoaderAircrafts] = useState<FleetAircraft[]>([]);
   const [fleetLiveRefreshedAt, setFleetLiveRefreshedAt] = useState<number | null>(null);
+  const [brandIslandWidth, setBrandIslandWidth] = useState<number | null>(null);
   const lastAutoLiveFetchRef = useRef<number>(0);
 
   // Theme state
@@ -750,8 +753,8 @@ export default function App() {
   // Active working dataset for map & search (sandboxNetwork when in Edit Mode, else workspace baseline)
   const activeDataset = sandboxMode ? sandboxNetwork : workspaceBaselineData;
 
-  // Collect not-in-use aircraft (with short names & assigned route colour) located at each airport ICAO
-  const parkedAircraftByAirport = useMemo(() => {
+  // Merge live Pilops telemetry with roster assignments & type names for both map badges and left-side fleet panel
+  const { liveFleetItems, parkedAircraftByAirport } = useMemo(() => {
     const rosterById = new Map<string, FleetAircraft>();
     const rosterByReg = new Map<string, FleetAircraft>();
     const loaderById = new Map<string, FleetAircraft>();
@@ -775,12 +778,13 @@ export default function App() {
     // Fresh aircraftType & simbriefAirframe come from live Pilops loader data
     registerInto(fleetLoaderAircrafts, loaderById, loaderByReg);
 
-    const map = new Map<string, ParkedAircraftBadge[]>();
+    const allItems: LiveFleetListItem[] = [];
+    const parkedMap = new Map<string, ParkedAircraftBadge[]>();
+
     for (const live of fleetLiveStates) {
-      const loc = live.currentLocation?.trim().toUpperCase();
-      if (!loc) continue;
+      const loc = live.currentLocation?.trim().toUpperCase() || '';
       const status = (live.status || '').trim().toUpperCase();
-      if (status === 'IN_USE' || status === 'IN_FLIGHT') continue;
+      const isInUse = status === 'IN_USE' || status === 'IN_FLIGHT' || status === 'BOOKED';
 
       const regUpper = live.registration?.trim().toUpperCase() || '';
       const rosterMeta =
@@ -803,20 +807,44 @@ export default function App() {
         DEFAULT_ROUTE_COLOR,
       );
 
-      const entry: ParkedAircraftBadge = {
+      const item: LiveFleetListItem = {
         id: live.id || live.registration,
         registration: live.registration,
         shortName,
         aircraftType,
         color,
+        status,
+        isInUse,
+        currentLocation: loc,
+        parked: live.parked,
+        ...(live.activeRouteOrigin ? { activeRouteOrigin: live.activeRouteOrigin } : {}),
+        ...(live.activeRouteDest ? { activeRouteDest: live.activeRouteDest } : {}),
+        ...(live.activeCallsign ? { activeCallsign: live.activeCallsign } : {}),
       };
+      allItems.push(item);
 
-      const existing = map.get(loc);
-      if (existing) existing.push(entry);
-      else map.set(loc, [entry]);
+      if (loc && !isInUse) {
+        const badge: ParkedAircraftBadge = {
+          id: item.id,
+          registration: item.registration,
+          shortName: item.shortName,
+          aircraftType: item.aircraftType,
+          color: item.color,
+        };
+        const existing = parkedMap.get(loc);
+        if (existing) existing.push(badge);
+        else parkedMap.set(loc, [badge]);
+      }
     }
 
-    map.forEach((list) => {
+    allItems.sort(
+      (a, b) =>
+        Number(b.isInUse) - Number(a.isInUse) ||
+        a.shortName.localeCompare(b.shortName) ||
+        a.registration.localeCompare(b.registration),
+    );
+
+    parkedMap.forEach((list) => {
       list.sort(
         (a, b) =>
           a.shortName.localeCompare(b.shortName) ||
@@ -824,7 +852,7 @@ export default function App() {
       );
     });
 
-    return map;
+    return { liveFleetItems: allItems, parkedAircraftByAirport: parkedMap };
   }, [
     fleetLiveStates,
     fleetLoaderAircrafts,
@@ -3023,6 +3051,7 @@ export default function App() {
         onOpenAircraftEditor={handleOpenAircraftEditor}
         onOpenAdminLogin={handleOpenAdminLogin}
         onSignOutAdmin={handleAdminSignOut}
+        onBrandWidthChange={setBrandIslandWidth}
       />
 
       {/* Shared Staging Overhaul Status Bar (Pilot Preview Mode) */}
@@ -3206,7 +3235,21 @@ export default function App() {
         />
       )}
 
-      {/* DEAT LOADER Attention Pop-Up (Top-Left Inset) */}
+      {/* Live Fleet List (Top-Left, matched to DEAT Global Network pill width; hidden when loader/token unavailable) */}
+      <FleetLivePanel
+        items={liveFleetItems}
+        airportByIcao={airportByIcao}
+        panelWidth={brandIslandWidth}
+        hidden={
+          sandboxMode ||
+          isStagingWorkspace ||
+          pinPickerActive ||
+          Boolean(selectedAirport || selectedRouteObj)
+        }
+        onFocusAirport={(ap) => mapRef.current?.flyToAirport(ap)}
+      />
+
+      {/* DEAT LOADER Attention Pop-Up (Top-Right Inset) */}
       <DeatLoaderPopup
         hidden={
           sandboxMode ||

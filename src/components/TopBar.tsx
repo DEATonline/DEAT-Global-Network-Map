@@ -42,6 +42,7 @@ interface TopBarProps {
   onOpenAircraftEditor: () => void;
   onOpenAdminLogin: () => void;
   onSignOutAdmin: () => void;
+  onBrandWidthChange?: (width: number) => void;
 }
 
 export function TopBar({
@@ -72,6 +73,7 @@ export function TopBar({
   onOpenAircraftEditor,
   onOpenAdminLogin,
   onSignOutAdmin,
+  onBrandWidthChange,
 }: TopBarProps) {
   const [fleetOpen, setFleetOpen] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -79,9 +81,30 @@ export function TopBar({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchHighlightIdx, setSearchHighlightIdx] = useState(0);
 
+  const brandIslandRef = useRef<HTMLDivElement | null>(null);
   const fleetWrapRef = useRef<HTMLDivElement | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!onBrandWidthChange) return;
+    const el = brandIslandRef.current;
+    if (!el) return;
+
+    const report = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0) onBrandWidthChange(Math.round(rect.width));
+    };
+    report();
+
+    const observer = new ResizeObserver(report);
+    observer.observe(el);
+    window.addEventListener('resize', report);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', report);
+    };
+  }, [onBrandWidthChange]);
 
   // Close popovers on outside click
   useEffect(() => {
@@ -172,6 +195,7 @@ export function TopBar({
       <header className="fixed top-3 inset-x-3 sm:inset-x-4 z-30 pointer-events-none flex items-center justify-between gap-2.5">
         {/* Left Floating Brand & Network Summary Island */}
         <div
+          ref={brandIslandRef}
           className={`apple-glass pointer-events-auto flex h-11 items-center overflow-hidden rounded-2xl transition-colors min-w-0 shrink-0 ${
             isStaging
               ? '!border-violet-600/85'

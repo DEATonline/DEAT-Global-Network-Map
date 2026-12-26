@@ -150,6 +150,9 @@ export interface FleetAircraftLiveState {
   fuel: number;
   fuelCapacity: number;
   fuelPercent: number;
+  activeRouteOrigin?: string;
+  activeRouteDest?: string;
+  activeCallsign?: string;
 }
 
 export interface ParkedAircraftBadge {
@@ -158,6 +161,21 @@ export interface ParkedAircraftBadge {
   shortName: string;
   aircraftType: string;
   color: string;
+}
+
+export interface LiveFleetListItem {
+  id: string;
+  registration: string;
+  shortName: string;
+  aircraftType: string;
+  color: string;
+  status: string;
+  isInUse: boolean;
+  currentLocation: string;
+  parked: boolean;
+  activeRouteOrigin?: string;
+  activeRouteDest?: string;
+  activeCallsign?: string;
 }
 
 export interface FleetData {

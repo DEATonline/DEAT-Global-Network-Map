@@ -154,6 +154,83 @@ export function sanitizeFleetLiveState(raw: unknown): FleetAircraftLiveState | n
   const isInsideOperatingArea =
     typeof obj.isInsideOperatingArea === 'boolean' ? obj.isInsideOperatingArea : true;
 
+  const flightObj =
+    (obj.currentFlight && typeof obj.currentFlight === 'object'
+      ? (obj.currentFlight as Record<string, unknown>)
+      : null) ??
+    (obj.activeFlight && typeof obj.activeFlight === 'object'
+      ? (obj.activeFlight as Record<string, unknown>)
+      : null) ??
+    (obj.flight && typeof obj.flight === 'object' ? (obj.flight as Record<string, unknown>) : null);
+
+  const pickIcao = (...values: unknown[]): string => {
+    for (const val of values) {
+      if (typeof val === 'string') {
+        const clean = normalizeIcaoField(val);
+        if (/^[A-Z0-9]{3,4}$/.test(clean)) return clean;
+      } else if (val && typeof val === 'object') {
+        const nested = val as Record<string, unknown>;
+        const nestedIcao = pickIcao(nested.icao, nested.code, nested.iata);
+        if (nestedIcao) return nestedIcao;
+      }
+    }
+    return '';
+  };
+
+  let activeRouteOrigin = pickIcao(
+    flightObj?.origin,
+    flightObj?.departureIcao,
+    flightObj?.departure,
+    flightObj?.dep,
+    flightObj?.from,
+    obj.activeRouteOrigin,
+    obj.origin,
+    obj.departureIcao,
+    obj.departure,
+  );
+  let activeRouteDest = pickIcao(
+    flightObj?.dest,
+    flightObj?.destination,
+    flightObj?.arrivalIcao,
+    flightObj?.arrival,
+    flightObj?.arr,
+    flightObj?.to,
+    obj.activeRouteDest,
+    obj.destination,
+    obj.dest,
+    obj.arrivalIcao,
+    obj.arrival,
+  );
+
+  if (!activeRouteOrigin || !activeRouteDest) {
+    const rawRouteStr = [
+      flightObj?.route,
+      obj.currentRoute,
+      obj.activeRoute,
+      typeof obj.route === 'string' ? obj.route : null,
+    ].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+    if (rawRouteStr) {
+      const parts = rawRouteStr
+        .toUpperCase()
+        .split(/\s*(?:->|→|–|-|>|\/|TO)\s*/)
+        .map((p) => normalizeIcaoField(p))
+        .filter((p) => /^[A-Z0-9]{3,4}$/.test(p));
+      if (parts.length >= 2) {
+        if (!activeRouteOrigin) activeRouteOrigin = parts[0];
+        if (!activeRouteDest) activeRouteDest = parts[1];
+      }
+    }
+  }
+
+  const rawCallsign = [
+    flightObj?.callsign,
+    flightObj?.flightNumber,
+    obj.activeCallsign,
+    obj.callsign,
+    obj.flightNumber,
+  ].find((v): v is string => typeof v === 'string' && v.trim().length > 0);
+  const activeCallsign = rawCallsign ? rawCallsign.trim().toUpperCase().slice(0, 20) : '';
+
   return {
     id,
     registration,
@@ -166,6 +243,9 @@ export function sanitizeFleetLiveState(raw: unknown): FleetAircraftLiveState | n
     fuel,
     fuelCapacity,
     fuelPercent,
+    ...(activeRouteOrigin ? { activeRouteOrigin } : {}),
+    ...(activeRouteDest ? { activeRouteDest } : {}),
+    ...(activeCallsign ? { activeCallsign } : {}),
   };
 }
 
