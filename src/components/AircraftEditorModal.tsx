@@ -88,7 +88,11 @@ interface AircraftEditorModalProps {
   pilopsFetchedAt: number | null;
   sharedLiveStates?: FleetAircraftLiveState[];
   sharedLiveRefreshedAt?: number | null;
-  onLiveStatesChange?: (states: FleetAircraftLiveState[], fetchedAt: number) => void;
+  onLiveStatesChange?: (
+    states: FleetAircraftLiveState[],
+    fetchedAt: number,
+    roster?: FleetAircraft[],
+  ) => void;
   onUpdateDraft: (updater: (prev: FleetData) => FleetData, fetchedAt?: number | null) => void;
   onUndo: () => void;
   onRedo: () => void;
@@ -262,11 +266,15 @@ export function AircraftEditorModal({
   const liveLookup = useMemo(() => buildLiveStateLookup(liveStates), [liveStates]);
 
   const applyLiveStates = useCallback(
-    (incomingLive: FleetAircraftLiveState[], fetchedAt: number | null) => {
+    (
+      incomingLive: FleetAircraftLiveState[],
+      fetchedAt: number | null,
+      incomingAircrafts?: FleetAircraft[],
+    ) => {
       const ts = fetchedAt ?? Date.now();
       setLiveStates(incomingLive);
       setLiveRefreshedAt(ts);
-      onLiveStatesChange?.(incomingLive, ts);
+      onLiveStatesChange?.(incomingLive, ts, incomingAircrafts);
       const incomingRoster: FleetAircraft[] = incomingLive.map((item) => ({
         id: item.id,
         registration: item.registration,
@@ -374,7 +382,7 @@ export function AircraftEditorModal({
           return;
         }
 
-        applyLiveStates(res.liveStates, res.fetchedAt);
+        applyLiveStates(res.liveStates, res.fetchedAt, res.aircrafts);
 
         if (!silent) {
           const lookup = buildLiveStateLookup(res.liveStates);
@@ -942,7 +950,7 @@ export function AircraftEditorModal({
         return;
       }
 
-      applyLiveStates(res.liveStates, res.fetchedAt);
+      applyLiveStates(res.liveStates, res.fetchedAt, res.aircrafts);
 
       if (res.aircrafts.length === 0) {
         setLoaderNotice({
@@ -996,7 +1004,7 @@ export function AircraftEditorModal({
 
       const liveFromFile = sanitizeFleetLivePayload(parsed);
       if (liveFromFile.length > 0) {
-        applyLiveStates(liveFromFile, fetchedAt);
+        applyLiveStates(liveFromFile, fetchedAt, sanitizedRoster.aircrafts);
       }
 
       setPendingImport({

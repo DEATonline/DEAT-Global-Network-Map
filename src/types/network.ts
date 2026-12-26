@@ -152,6 +152,13 @@ export interface FleetAircraftLiveState {
   fuelPercent: number;
 }
 
+export interface ParkedAircraftBadge {
+  id: string;
+  registration: string;
+  shortName: string;
+  aircraftType: string;
+}
+
 export interface FleetData {
   aircrafts: FleetAircraft[];
 }

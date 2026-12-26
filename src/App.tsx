@@ -20,11 +20,13 @@ import {
   BackupDocument,
   DEFAULT_ROUTE_COLOR,
   FilterState,
+  FleetAircraft,
   FleetAircraftLiveState,
   FleetData,
   FleetDocument,
   NetworkData,
   NetworkSaveSlot,
+  ParkedAircraftBadge,
   RouteSector,
   SandboxTool,
   StagingDocument,
@@ -52,6 +54,7 @@ import {
   applyFleetAssignmentsToNetwork,
   areFleetsEqual,
   cloneFleetData,
+  getAircraftShortName,
   resolveFleetForRoute,
   sanitizeFleetPayload,
 } from './utils/fleetUtils';
@@ -290,6 +293,7 @@ export default function App() {
 
   // Live Pilops fleet telemetry (strictly in-memory via DEAT Loader; powers parked aircraft map indicators)
   const [fleetLiveStates, setFleetLiveStates] = useState<FleetAircraftLiveState[]>([]);
+  const [fleetLoaderAircrafts, setFleetLoaderAircrafts] = useState<FleetAircraft[]>([]);
   const [fleetLiveRefreshedAt, setFleetLiveRefreshedAt] = useState<number | null>(null);
   const lastAutoLiveFetchRef = useRef<number>(0);
 
@@ -361,6 +365,7 @@ export default function App() {
         if (cancelled) return;
         if (res.connected && res.inDeatAirline && !res.error) {
           setFleetLiveStates(res.liveStates);
+          setFleetLoaderAircrafts(res.aircrafts);
           setFleetLiveRefreshedAt(res.fetchedAt ?? Date.now());
         }
       } catch {
@@ -375,6 +380,7 @@ export default function App() {
         pullLiveFleet(false);
       } else {
         setFleetLiveStates([]);
+        setFleetLoaderAircrafts([]);
         setFleetLiveRefreshedAt(null);
       }
     });
@@ -394,26 +400,74 @@ export default function App() {
   }, []);
 
   const handleFleetLiveStatesChange = useCallback(
-    (states: FleetAircraftLiveState[], fetchedAt: number) => {
+    (states: FleetAircraftLiveState[], fetchedAt: number, roster?: FleetAircraft[]) => {
       setFleetLiveStates(states);
+      if (roster && roster.length > 0) {
+        setFleetLoaderAircrafts(roster);
+      }
       setFleetLiveRefreshedAt(fetchedAt);
       lastAutoLiveFetchRef.current = Date.now();
     },
     [],
   );
 
-  // Count not-in-use aircraft currently located at each airport ICAO
-  const idleAircraftCountByAirport = useMemo(() => {
-    const counts = new Map<string, number>();
+  // Collect not-in-use aircraft (with short names) currently located at each airport ICAO
+  const parkedAircraftByAirport = useMemo(() => {
+    const byId = new Map<string, FleetAircraft>();
+    const byReg = new Map<string, FleetAircraft>();
+
+    const registerRoster = (list?: FleetAircraft[]) => {
+      if (!list) return;
+      for (const ac of list) {
+        if (ac.id && !ac.id.startsWith('manual-')) byId.set(ac.id, ac);
+        if (ac.registration) byReg.set(ac.registration.trim().toUpperCase(), ac);
+      }
+    };
+
+    // Saved roster first, then admin draft, then live Pilops roster for freshest type/airframe info
+    registerRoster(fleetDoc?.data.aircrafts);
+    registerRoster(fleetDraft.aircrafts);
+    registerRoster(fleetLoaderAircrafts);
+
+    const map = new Map<string, ParkedAircraftBadge[]>();
     for (const live of fleetLiveStates) {
       const loc = live.currentLocation?.trim().toUpperCase();
       if (!loc) continue;
       const status = (live.status || '').trim().toUpperCase();
       if (status === 'IN_USE' || status === 'IN_FLIGHT') continue;
-      counts.set(loc, (counts.get(loc) ?? 0) + 1);
+
+      const meta =
+        (live.id ? byId.get(live.id) : undefined) ??
+        (live.registration ? byReg.get(live.registration.trim().toUpperCase()) : undefined);
+
+      const shortName = getAircraftShortName(
+        meta?.aircraftType,
+        meta?.simbriefAirframe,
+        live.registration,
+      );
+
+      const entry: ParkedAircraftBadge = {
+        id: live.id || live.registration,
+        registration: live.registration,
+        shortName,
+        aircraftType: meta?.aircraftType || '',
+      };
+
+      const existing = map.get(loc);
+      if (existing) existing.push(entry);
+      else map.set(loc, [entry]);
     }
-    return counts;
-  }, [fleetLiveStates]);
+
+    map.forEach((list) => {
+      list.sort(
+        (a, b) =>
+          a.shortName.localeCompare(b.shortName) ||
+          a.registration.localeCompare(b.registration),
+      );
+    });
+
+    return map;
+  }, [fleetLiveStates, fleetLoaderAircrafts, fleetDoc?.data.aircrafts, fleetDraft.aircrafts]);
 
   const handleCloseDiscordModal = useCallback(() => {
     setDiscordModalOpen(false);
@@ -2869,7 +2923,7 @@ export default function App() {
         showAirportCounts={Boolean(isAdminUnlocked && adminOverlays.showAirportCounts)}
         airportCounts={activeAirportCounts}
         liveAirportCounts={liveAirportCounts}
-        idleAircraftCountByAirport={idleAircraftCountByAirport}
+        parkedAircraftByAirport={parkedAircraftByAirport}
         sandboxMode={sandboxMode}
         sandboxTool={sandboxTool}
         sandboxPendingOrigin={sandboxPendingOrigin}

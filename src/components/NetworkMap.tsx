@@ -16,6 +16,7 @@ import worldAtlas from 'world-atlas/countries-110m.json';
 import {
   Airport,
   DEFAULT_ROUTE_COLOR,
+  ParkedAircraftBadge,
   RouteSector,
   SandboxTool,
 } from '../types/network';
@@ -59,7 +60,7 @@ interface NetworkMapProps {
   showAirportCounts: boolean;
   airportCounts: Map<string, number>;
   liveAirportCounts: Map<string, number>;
-  idleAircraftCountByAirport?: Map<string, number>;
+  parkedAircraftByAirport?: Map<string, ParkedAircraftBadge[]>;
   sandboxMode: boolean;
   sandboxTool: SandboxTool;
   sandboxPendingOrigin: string | null;
@@ -182,6 +183,17 @@ function estimateTextWidth(text: string, fontSize: number): number {
     else units += 0.54;
   }
   return Math.max(24, Math.min(138, units * fontSize));
+}
+
+function estimateShortLabelWidth(text: string, fontSize: number): number {
+  let units = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if ('I1'.includes(ch)) units += 0.48;
+    else if ('WM'.includes(ch)) units += 0.82;
+    else units += 0.64;
+  }
+  return Math.max(12, units * fontSize);
 }
 
 function prefersReducedMotion(): boolean {
@@ -336,7 +348,7 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
     showAirportCounts,
     airportCounts,
     liveAirportCounts,
-    idleAircraftCountByAirport,
+    parkedAircraftByAirport,
     sandboxMode,
     sandboxTool,
     sandboxPendingOrigin,
@@ -855,13 +867,28 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
       const showIcao = isHub || isFocus || k >= 2.1;
       const cityDisplay = formatCityName(airport.city);
       const fontSize = isHub || isFocus ? 13 : 11.5;
-      const hasIdleAircraft = (idleAircraftCountByAirport?.get(airport.icao) ?? 0) > 0;
-      const idleIconExtraW = hasIdleAircraft ? fontSize + 3.5 : 0;
-      const textW = Math.max(
-        estimateTextWidth(cityDisplay, fontSize) + idleIconExtraW + 8,
-        showIcao ? airport.icao.length * 6.4 + 6 : 0,
+      const parkedList = parkedAircraftByAirport?.get(airport.icao) ?? [];
+      const hasParkedAircraft = parkedList.length > 0;
+      const leftColW = Math.max(
+        estimateTextWidth(cityDisplay, fontSize),
+        showIcao ? airport.icao.length * 6.4 : 0,
       );
-      const boxH = showIcao ? 24 : 15;
+      let textW = leftColW + 8;
+      let boxH = showIcao ? 24 : 15;
+      if (hasParkedAircraft) {
+        const iconSize = fontSize;
+        const iconToTextGap = 2.5;
+        const colGap = 4.5;
+        const shortFontSize = Math.max(9.5, fontSize - 1);
+        const rowStep = Math.round(fontSize * 1.12);
+        const maxShortW = parkedList.reduce(
+          (max, ac) => Math.max(max, estimateShortLabelWidth(ac.shortName, shortFontSize)),
+          0,
+        );
+        const rightColW = iconSize + iconToTextGap + maxShortW;
+        textW = leftColW + colGap + rightColW + 8;
+        boxH = Math.max(boxH, parkedList.length * rowStep + 2);
+      }
       const pinClear = isFocus ? 10 : isHub ? 9 : 7;
 
       const candidates: Array<{
@@ -1000,7 +1027,7 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
     showAirportCounts,
     addedAirportIcaos,
     modifiedAirportIcaos,
-    idleAircraftCountByAirport,
+    parkedAircraftByAirport,
   ]);
 
   useEffect(() => {
@@ -1423,14 +1450,25 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
               const showIcao = showLabel && (airport.isHub || isFocus || isConnectedPeer || k >= 2.1);
               const cityDisplay = formatCityName(airport.city);
               const labelFontSize = airport.isHub || isFocus ? 13 : 11.5;
-              const idleAircraftCount = idleAircraftCountByAirport?.get(airport.icao) ?? 0;
-              const hasIdleAircraft = idleAircraftCount > 0;
-              const idleIconSize = labelFontSize;
-              const idleIconGap = 3.5;
+              const parkedList = parkedAircraftByAirport?.get(airport.icao) ?? [];
+              const hasParkedAircraft = parkedList.length > 0;
+              const iconSize = labelFontSize;
+              const colGap = 4.5;
+              const iconToTextGap = 2.5;
+              const shortFontSize = Math.max(9.5, labelFontSize - 1);
+              const rowStep = Math.round(labelFontSize * 1.12);
               const estCityW = estimateTextWidth(cityDisplay, labelFontSize);
-              const cityRowTotalW = hasIdleAircraft
-                ? estCityW + idleIconGap + idleIconSize
-                : estCityW;
+              const icaoW = showIcao ? airport.icao.length * 6.2 : 0;
+              const leftColW = Math.max(estCityW, icaoW);
+              const maxShortW = hasParkedAircraft
+                ? parkedList.reduce(
+                    (max, ac) =>
+                      Math.max(max, estimateShortLabelWidth(ac.shortName, shortFontSize)),
+                    0,
+                  )
+                : 0;
+              const rightColW = hasParkedAircraft ? iconSize + iconToTextGap + maxShortW : 0;
+              const totalLabelW = hasParkedAircraft ? leftColW + colGap + rightColW : leftColW;
 
               const outerR = isFocus
                 ? 7.4
@@ -1444,9 +1482,15 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
               const outerStrokeW = isFocus ? 2.6 : airport.isHub || isConnectedPeer ? 2.3 : 1.8;
               const innerR = airport.isHub || isFocus ? 2.2 : isConnectedPeer ? 1.5 : 0;
 
+              const pinClear = isFocus ? 10 : airport.isHub ? 9 : 7;
+              const stackBottom = hasParkedAircraft
+                ? Math.max(showIcao ? 12 : 1, (parkedList.length - 1) * rowStep + 1)
+                : showIcao
+                  ? 12
+                  : 1;
+
               // Center-anchored label block translated smoothly via CSS transform (zero anchor-flip jump)
-              const labelHalfW =
-                Math.max(cityRowTotalW, showIcao ? airport.icao.length * 6.2 : 0) / 2;
+              const labelHalfW = totalLabelW / 2;
               const sideOffset = outerR + 6 + labelHalfW;
               const labelTx =
                 effectiveLabelPos === 'right'
@@ -1454,8 +1498,15 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
                   : effectiveLabelPos === 'left'
                     ? -sideOffset
                     : 0;
-              const labelTy =
-                effectiveLabelPos === 'top'
+              const labelTy = hasParkedAircraft
+                ? effectiveLabelPos === 'top'
+                  ? -pinClear - stackBottom
+                  : effectiveLabelPos === 'right' || effectiveLabelPos === 'left'
+                    ? (labelFontSize - stackBottom) / 2
+                    : airport.isHub || isFocus
+                      ? 17
+                      : 15
+                : effectiveLabelPos === 'top'
                   ? showIcao
                     ? -21
                     : -10
@@ -1495,8 +1546,10 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
                   tabIndex={isCoordinatePickMode ? -1 : 0}
                   role="button"
                   aria-label={`${cityDisplay} (${airport.icao})${airport.isHub ? ', Hub' : ''}${
-                    hasIdleAircraft
-                      ? `, ${idleAircraftCount} available aircraft`
+                    hasParkedAircraft
+                      ? `, parked aircraft: ${parkedList
+                          .map((ac) => `${ac.shortName}${ac.registration ? ` (${ac.registration})` : ''}`)
+                          .join(', ')}`
                       : ''
                   }`}
                   onMouseEnter={() => {
@@ -1618,35 +1671,50 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
                               ? '#15803d'
                               : '#EE1C25';
 
-                      if (!hasIdleAircraft) {
+                      if (!hasParkedAircraft) {
                         return (
-                          <text
-                            className="map-label-city"
-                            textAnchor="middle"
-                            x={0}
-                            y={0}
-                            fontSize={`${labelFontSize}px`}
-                            stroke={labelHalo}
-                            strokeWidth="3.2px"
-                            fill={cityFillColor}
-                          >
-                            {cityDisplay}
-                          </text>
+                          <>
+                            <text
+                              className="map-label-city"
+                              textAnchor="middle"
+                              x={0}
+                              y={0}
+                              fontSize={`${labelFontSize}px`}
+                              stroke={labelHalo}
+                              strokeWidth="3.2px"
+                              fill={cityFillColor}
+                            >
+                              {cityDisplay}
+                            </text>
+
+                            <text
+                              className="map-label-icao"
+                              textAnchor="middle"
+                              x={0}
+                              y={11}
+                              fontSize="10px"
+                              stroke={labelHalo}
+                              strokeWidth="2.8px"
+                              fill={darkMode ? '#cbd5e1' : '#5b6472'}
+                              style={{ opacity: showIcao ? 1 : 0 }}
+                            >
+                              {airport.icao}
+                            </text>
+                          </>
                         );
                       }
 
-                      const textEndX = (estCityW - idleIconGap - idleIconSize) / 2;
-                      const iconLeftX = textEndX + idleIconGap;
-                      const iconTopY = -labelFontSize * 0.84;
-                      const iconScale = idleIconSize / 24;
+                      const leftColCenterX = -totalLabelW / 2 + leftColW / 2;
+                      const rightColStartX = -totalLabelW / 2 + leftColW + colGap;
+                      const iconScale = iconSize / 24;
                       const iconStrokeW = 2.8 / iconScale;
 
                       return (
                         <>
                           <text
                             className="map-label-city"
-                            textAnchor="end"
-                            x={textEndX}
+                            textAnchor="middle"
+                            x={leftColCenterX}
                             y={0}
                             fontSize={`${labelFontSize}px`}
                             stroke={labelHalo}
@@ -1655,36 +1723,59 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
                           >
                             {cityDisplay}
                           </text>
-                          <g
-                            transform={`translate(${iconLeftX.toFixed(2)}, ${iconTopY.toFixed(2)}) scale(${iconScale.toFixed(4)})`}
+
+                          <text
+                            className="map-label-icao"
+                            textAnchor="middle"
+                            x={leftColCenterX}
+                            y={11}
+                            fontSize="10px"
+                            stroke={labelHalo}
+                            strokeWidth="2.8px"
+                            fill={darkMode ? '#cbd5e1' : '#5b6472'}
+                            style={{ opacity: showIcao ? 1 : 0 }}
                           >
-                            <path
-                              d="M21 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z"
-                              transform="rotate(45 12 12)"
-                              fill={cityFillColor}
-                              stroke={labelHalo}
-                              strokeWidth={iconStrokeW}
-                              strokeLinejoin="round"
-                              style={{ paintOrder: 'stroke' }}
-                            />
-                          </g>
+                            {airport.icao}
+                          </text>
+
+                          {parkedList.map((ac, idx) => {
+                            const rowY = idx * rowStep;
+                            const iconTopY = rowY - labelFontSize * 0.84;
+                            const shortX = rightColStartX + iconSize + iconToTextGap;
+                            return (
+                              <g key={`${ac.id}-${idx}`}>
+                                <g
+                                  transform={`translate(${rightColStartX.toFixed(2)}, ${iconTopY.toFixed(2)}) scale(${iconScale.toFixed(4)})`}
+                                >
+                                  <path
+                                    d="M21 16v-2l-8-5V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5l8 2.5z"
+                                    transform="rotate(45 12 12)"
+                                    fill={cityFillColor}
+                                    stroke={labelHalo}
+                                    strokeWidth={iconStrokeW}
+                                    strokeLinejoin="round"
+                                    style={{ paintOrder: 'stroke' }}
+                                  />
+                                </g>
+                                <text
+                                  className="map-label-icao"
+                                  textAnchor="start"
+                                  x={shortX.toFixed(2)}
+                                  y={rowY}
+                                  fontSize={`${shortFontSize}px`}
+                                  stroke={labelHalo}
+                                  strokeWidth="2.8px"
+                                  fill={cityFillColor}
+                                  style={{ fontWeight: 700 }}
+                                >
+                                  {ac.shortName}
+                                </text>
+                              </g>
+                            );
+                          })}
                         </>
                       );
                     })()}
-
-                    <text
-                      className="map-label-icao"
-                      textAnchor="middle"
-                      x={0}
-                      y={11}
-                      fontSize="10px"
-                      stroke={labelHalo}
-                      strokeWidth="2.8px"
-                      fill={darkMode ? '#cbd5e1' : '#5b6472'}
-                      style={{ opacity: showIcao ? 1 : 0 }}
-                    >
-                      {airport.icao}
-                    </text>
                   </g>
                 </g>
               );

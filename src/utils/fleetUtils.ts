@@ -607,3 +607,85 @@ export function formatFuelValue(value: number): string {
   if (!Number.isFinite(value)) return '0';
   return Math.round(value).toLocaleString();
 }
+
+const AIRCRAFT_SHORT_NAME_RULES: Array<[RegExp, string]> = [
+  [/\ba\s?310\b/i, 'A310'],
+  [/\ba\s?318\b/i, 'A318'],
+  [/\ba\s?319\s*neo\b|\ba19n\b/i, 'A19N'],
+  [/\ba\s?319\b/i, 'A319'],
+  [/\ba\s?320\s*neo\b|\ba20n\b|\ba32n\b/i, 'A32N'],
+  [/\ba\s?320\b/i, 'A320'],
+  [/\ba\s?321\s*xlr\b|\ba21x\b/i, 'A21X'],
+  [/\ba\s?321\s*neo\b|\ba21n\b/i, 'A21N'],
+  [/\ba\s?321\b/i, 'A321'],
+  [/\ba\s?330[- ]?200\b|\ba332\b/i, 'A332'],
+  [/\ba\s?330[- ]?300\b|\ba333\b/i, 'A333'],
+  [/\ba\s?330[- ]?800\b|\ba338\b/i, 'A338'],
+  [/\ba\s?330[- ]?900\b|\ba339\b/i, 'A339'],
+  [/\ba\s?340[- ]?300\b|\ba343\b/i, 'A343'],
+  [/\ba\s?340[- ]?500\b|\ba345\b/i, 'A345'],
+  [/\ba\s?340[- ]?600\b|\ba346\b/i, 'A346'],
+  [/\ba\s?350[- ]?900\b|\ba359\b/i, 'A359'],
+  [/\ba\s?350[- ]?1000\b|\ba35k\b/i, 'A35K'],
+  [/\ba\s?380\b|\ba388\b/i, 'A388'],
+  [/\b707[- ]?320|\bb703\b/i, 'B703'],
+  [/\b707\b/i, 'B707'],
+  [/\b737\s*max\s*8\b|\b737[- ]?8\b|\bb38m\b/i, 'B38M'],
+  [/\b737\s*max\s*9\b|\bb39m\b/i, 'B39M'],
+  [/\b737[- ]?700\b|\bb737\b/i, 'B737'],
+  [/\b737[- ]?800\b|\bb738\b/i, 'B738'],
+  [/\b737[- ]?900\b|\bb739\b/i, 'B739'],
+  [/\b747[- ]?400\b|\bb744\b/i, 'B744'],
+  [/\b747[- ]?8\b|\bb748\b/i, 'B748'],
+  [/\b757[- ]?200\b|\bb752\b/i, 'B752'],
+  [/\b757[- ]?300\b|\bb753\b/i, 'B753'],
+  [/\b767[- ]?300\b|\bb763\b/i, 'B763'],
+  [/\b777[- ]?200\b|\bb772\b/i, 'B772'],
+  [/\b777[- ]?300\b|\bb77w\b/i, 'B77W'],
+  [/\b787[- ]?8\b|\bb788\b/i, 'B788'],
+  [/\b787[- ]?9\b|\bb789\b/i, 'B789'],
+  [/\b787[- ]?10\b|\bb78x\b/i, 'B78X'],
+  [/citation\s+longitude|\bc700\b/i, 'C700'],
+  [/\bmd[- ]?11\b/i, 'MD11'],
+  [/\bmd[- ]?82\b|\bmd82\b/i, 'MD82'],
+  [/\bmd[- ]?83\b|\bmd83\b/i, 'MD83'],
+  [/\be[- ]?175\b|\be75l\b|\be75s\b/i, 'E175'],
+  [/\be[- ]?190\b|\be190\b/i, 'E190'],
+  [/\be[- ]?195\b|\be195\b/i, 'E195'],
+  [/\bcrj[- ]?700\b|\bcrj7\b/i, 'CRJ7'],
+  [/\bcrj[- ]?900\b|\bcrj9\b/i, 'CRJ9'],
+  [/\batr[- ]?72\b|\bat76\b/i, 'AT76'],
+];
+
+/**
+ * Returns a concise ICAO-style aircraft short name for map badges (e.g. A32N, B738, MD11, C700).
+ * Uses SimBrief airframe directly when it looks like a real short code; otherwise derives from type name.
+ */
+export function getAircraftShortName(
+  aircraftType?: string,
+  simbriefAirframe?: string,
+  registration?: string,
+): string {
+  const cleanAirframe = (simbriefAirframe ?? '').trim().toUpperCase();
+  if (/^[A-Z][A-Z0-9]{1,5}$/.test(cleanAirframe)) {
+    return cleanAirframe;
+  }
+
+  const cleanType = (aircraftType ?? '').trim();
+  if (cleanType) {
+    for (const [pattern, code] of AIRCRAFT_SHORT_NAME_RULES) {
+      if (pattern.test(cleanType)) return code;
+    }
+    const stripped = cleanType
+      .replace(/^(mcdonnell\s+douglas|airbus|boeing|douglas|cessna|embraer|bombardier|de\s+havilland|beechcraft|piper|gulfstream|dassault)\s+/i, '')
+      .replace(/[^A-Za-z0-9]/g, '')
+      .toUpperCase();
+    if (stripped) {
+      return stripped.slice(0, 6);
+    }
+  }
+
+  const cleanReg = (registration ?? '').trim().toUpperCase();
+  return cleanReg.slice(0, 8) || 'ACFT';
+}
+
