@@ -22,6 +22,7 @@ interface InspectorPanelProps {
   onSelectRoute: (route: RouteSector, routeKey: string) => void;
   onToggleReverseRoute?: () => void;
   onFocusAirport: (airport: Airport) => void;
+  onOpenLoaderGuide?: () => void;
   onClose: () => void;
 }
 
@@ -36,6 +37,7 @@ export function InspectorPanel({
   onSelectRoute,
   onToggleReverseRoute,
   onFocusAirport,
+  onOpenLoaderGuide,
   onClose,
 }: InspectorPanelProps) {
   if (!selectedAirport && !selectedRoute) return null;
@@ -307,8 +309,20 @@ export function InspectorPanel({
                 aria-hidden="true"
               />
               <p className="leading-snug font-normal">
-                This route uses <strong className="font-bold">Cargo Hopping</strong>! Please use
-                the <strong className="font-bold">DEAT Loader</strong> for maximum efficiency.
+                <strong className="font-bold">Warning:</strong> This route must be flown exactly as
+                depicted &amp; using the{' '}
+                {onOpenLoaderGuide ? (
+                  <button
+                    type="button"
+                    onClick={onOpenLoaderGuide}
+                    className="inline font-bold underline decoration-amber-700/70 dark:decoration-amber-300/70 underline-offset-2 transition-colors hover:text-[#EE1C25] dark:hover:text-[#ff6b72] hover:decoration-current cursor-pointer"
+                  >
+                    DEAT Loader Browser Extension
+                  </button>
+                ) : (
+                  <strong className="font-bold">DEAT Loader Browser Extension</strong>
+                )}{' '}
+                is mandatory!
               </p>
             </div>
           )}

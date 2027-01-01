@@ -1842,9 +1842,12 @@ export const NetworkMap = forwardRef<NetworkMapHandle, NetworkMapProps>(function
                     aria-hidden="true"
                   />
                   <span>
-                    This route uses <strong className="font-bold">Cargo Hopping</strong>! Please
-                    use the <strong className="font-bold">DEAT Loader</strong> for maximum
-                    efficiency.
+                    <strong className="font-bold">Warning:</strong> This route must be flown exactly
+                    as depicted &amp; using the{' '}
+                    <strong className="font-bold underline underline-offset-2 decoration-amber-700/60 dark:decoration-amber-300/60">
+                      DEAT Loader Browser Extension
+                    </strong>{' '}
+                    is mandatory!
                   </span>
                 </div>
               )}

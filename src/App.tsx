@@ -3284,6 +3284,7 @@ export default function App() {
           }}
           onToggleReverseRoute={() => setSelectedRouteReversed((r) => !r)}
           onFocusAirport={(ap) => mapRef.current?.flyToAirport(ap)}
+          onOpenLoaderGuide={() => setLoaderModalOpen(true)}
           onClose={clearInspector}
         />
       )}
