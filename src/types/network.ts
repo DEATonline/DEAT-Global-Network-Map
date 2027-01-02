@@ -192,6 +192,35 @@ export interface FleetDocument {
   pilopsFetchedAt: number | null;
 }
 
+export type StandSize = 'SMALL' | 'MEDIUM' | 'LARGE';
+
+export interface DeatStand {
+  id: string;
+  name: string;
+  locationIcao: string;
+  size: StandSize;
+  status: string;
+  isOwner: boolean;
+  isRented: boolean;
+  expiresAt: string | number | null;
+  capacities?: unknown;
+  coordinates?: unknown;
+}
+
+export interface AirportStandCounts {
+  SMALL: number;
+  MEDIUM: number;
+  LARGE: number;
+  total: number;
+}
+
+export interface AirportStandsSummary {
+  icao: string;
+  counts: AirportStandCounts;
+  nextExpiresAt: string | number | null;
+  stands: DeatStand[];
+}
+
 export interface ToastMessage {
   id: string;
   tone: 'info' | 'success' | 'warning' | 'error';

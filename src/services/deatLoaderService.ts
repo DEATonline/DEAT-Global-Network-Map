@@ -1,7 +1,19 @@
-import { FleetAircraft, FleetAircraftLiveState } from '../types/network';
+import {
+  AirportStandCounts,
+  AirportStandsSummary,
+  DeatStand,
+  FleetAircraft,
+  FleetAircraftLiveState,
+  StandSize,
+} from '../types/network';
 import { sanitizeFleetLivePayload, sanitizeFleetPayload } from '../utils/fleetUtils';
 
 export const DEAT_MAP_ORIGIN = 'https://deatonline.github.io';
+
+export interface DeatLoaderCapabilities {
+  stands?: boolean;
+  [key: string]: unknown;
+}
 
 export interface DeatLoaderFleetResult {
   installed: boolean;
@@ -14,14 +26,349 @@ export interface DeatLoaderFleetResult {
   wrongOrigin?: boolean;
 }
 
+export interface DeatLoaderStandsResult {
+  installed: boolean;
+  supported: boolean;
+  connected: boolean;
+  inDeatAirline: boolean;
+  edition?: string;
+  fetchedAt: number | null;
+  stands: DeatStand[];
+  byAirport: Record<string, AirportStandsSummary>;
+  error: string | null;
+  wrongOrigin?: boolean;
+}
+
 export interface DeatLoaderStateEvent {
   connected: boolean;
   version?: string;
+  edition?: string;
+  capabilities?: DeatLoaderCapabilities;
+}
+
+export interface DeatLoaderPingResult {
+  installed: boolean;
+  connected: boolean;
+  edition?: string;
+  version?: string;
+  capabilities?: DeatLoaderCapabilities;
+  supportsStands: boolean;
+}
+
+let cachedEdition: string | undefined;
+let cachedCapabilities: DeatLoaderCapabilities | undefined;
+let passiveListenerAttached = false;
+
+function readDatasetEdition(): string | undefined {
+  if (typeof document === 'undefined') return undefined;
+  const raw = document.documentElement?.dataset?.deatLoaderEdition;
+  return typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : undefined;
+}
+
+function updateCachedLoaderMeta(msg: Record<string, unknown>): void {
+  if (typeof msg.edition === 'string' && msg.edition.trim()) {
+    cachedEdition = msg.edition.trim().toLowerCase();
+  }
+  if (msg.capabilities && typeof msg.capabilities === 'object') {
+    cachedCapabilities = {
+      ...(cachedCapabilities ?? {}),
+      ...(msg.capabilities as DeatLoaderCapabilities),
+    };
+  }
+}
+
+function ensurePassiveMetaListener(): void {
+  if (passiveListenerAttached || typeof window === 'undefined' || !isOnDeatLoaderOrigin()) {
+    return;
+  }
+  passiveListenerAttached = true;
+  window.addEventListener('message', (event: MessageEvent) => {
+    if (event.source !== window || event.origin !== DEAT_MAP_ORIGIN) return;
+    const msg = event.data as Record<string, unknown> | null;
+    if (!msg || msg.source !== 'deat-loader-extension') return;
+    if (
+      msg.type === 'DEAT_LOADER_READY' ||
+      msg.type === 'DEAT_LOADER_CONNECTION_CHANGED' ||
+      msg.type === 'DEAT_MAP_PONG'
+    ) {
+      updateCachedLoaderMeta(msg);
+    }
+  });
 }
 
 export function isOnDeatLoaderOrigin(): boolean {
   if (typeof window === 'undefined') return false;
   return window.location.origin === DEAT_MAP_ORIGIN;
+}
+
+export function hasDeatLoaderStandsCapability(): boolean {
+  const datasetEdition = readDatasetEdition();
+  if (datasetEdition === 'admin') return true;
+  if (cachedEdition === 'admin') return true;
+  if (cachedCapabilities?.stands === true) return true;
+  return false;
+}
+
+export function parseStandExpiryMs(value: string | number | null | undefined): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    return value < 1e12 ? value * 1000 : value;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (/^\d+(\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (!Number.isFinite(n) || n <= 0) return null;
+      return n < 1e12 ? n * 1000 : n;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+function normalizeStandSize(raw: unknown): StandSize | null {
+  if (typeof raw !== 'string') return null;
+  const upper = raw.trim().toUpperCase();
+  if (upper === 'SMALL' || upper === 'MEDIUM' || upper === 'LARGE') {
+    return upper;
+  }
+  return null;
+}
+
+function normalizeExpiresAt(raw: unknown): string | number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  return null;
+}
+
+function sanitizeStand(raw: unknown, fallbackIcao = '', fallbackIdx = 0): DeatStand | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+
+  const size = normalizeStandSize(obj.size);
+  if (!size) return null;
+
+  const rawIcao =
+    typeof obj.locationIcao === 'string' && obj.locationIcao.trim()
+      ? obj.locationIcao
+      : fallbackIcao;
+  const locationIcao = rawIcao.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+  if (!locationIcao) return null;
+
+  const name =
+    typeof obj.name === 'string' && obj.name.trim()
+      ? obj.name.trim().slice(0, 80)
+      : `${size} Stand ${fallbackIdx + 1}`;
+
+  const rawId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().slice(0, 80) : '';
+  const id = rawId || `${locationIcao}-${size}-${name}-${fallbackIdx}`;
+
+  const status =
+    typeof obj.status === 'string' && obj.status.trim()
+      ? obj.status.trim().toUpperCase().slice(0, 40)
+      : '';
+
+  const expiresAt = normalizeExpiresAt(obj.expiresAt);
+
+  return {
+    id,
+    name,
+    locationIcao,
+    size,
+    status,
+    isOwner: Boolean(obj.isOwner),
+    isRented: Boolean(obj.isRented),
+    expiresAt,
+    ...(obj.capacities !== undefined ? { capacities: obj.capacities } : {}),
+    ...(obj.coordinates !== undefined ? { coordinates: obj.coordinates } : {}),
+  };
+}
+
+function toCount(value: unknown, fallback: number): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.round(n);
+}
+
+function computeEarliestExpiry(stands: DeatStand[]): string | number | null {
+  let bestVal: string | number | null = null;
+  let bestMs = Number.POSITIVE_INFINITY;
+  for (const stand of stands) {
+    const ms = parseStandExpiryMs(stand.expiresAt);
+    if (ms !== null && ms < bestMs) {
+      bestMs = ms;
+      bestVal = stand.expiresAt;
+    }
+  }
+  return bestVal;
+}
+
+function computeCountsFromStands(stands: DeatStand[]): AirportStandCounts {
+  let SMALL = 0;
+  let MEDIUM = 0;
+  let LARGE = 0;
+  for (const s of stands) {
+    if (s.size === 'SMALL') SMALL += 1;
+    else if (s.size === 'MEDIUM') MEDIUM += 1;
+    else if (s.size === 'LARGE') LARGE += 1;
+  }
+  return { SMALL, MEDIUM, LARGE, total: SMALL + MEDIUM + LARGE };
+}
+
+function sanitizeStandsPayload(msg: Record<string, unknown>): {
+  stands: DeatStand[];
+  byAirport: Record<string, AirportStandsSummary>;
+} {
+  const rawFlat = Array.isArray(msg.stands) ? msg.stands : [];
+  const flatStands: DeatStand[] = [];
+  for (let i = 0; i < rawFlat.length; i += 1) {
+    const s = sanitizeStand(rawFlat[i], '', i);
+    if (s) flatStands.push(s);
+  }
+
+  const byAirport: Record<string, AirportStandsSummary> = {};
+  if (msg.byAirport && typeof msg.byAirport === 'object' && !Array.isArray(msg.byAirport)) {
+    const rawMap = msg.byAirport as Record<string, unknown>;
+    for (const [rawKey, rawEntry] of Object.entries(rawMap)) {
+      const icao = rawKey.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+      if (!icao || !rawEntry || typeof rawEntry !== 'object') continue;
+      const entry = rawEntry as Record<string, unknown>;
+      const rawEntryStands = Array.isArray(entry.stands) ? entry.stands : [];
+      const entryStands: DeatStand[] = [];
+      for (let i = 0; i < rawEntryStands.length; i += 1) {
+        const s = sanitizeStand(rawEntryStands[i], icao, i);
+        if (s) entryStands.push(s);
+      }
+      const derivedCounts = computeCountsFromStands(entryStands);
+      const rawCounts =
+        entry.counts && typeof entry.counts === 'object'
+          ? (entry.counts as Record<string, unknown>)
+          : null;
+      const SMALL = rawCounts ? toCount(rawCounts.SMALL, derivedCounts.SMALL) : derivedCounts.SMALL;
+      const MEDIUM = rawCounts
+        ? toCount(rawCounts.MEDIUM, derivedCounts.MEDIUM)
+        : derivedCounts.MEDIUM;
+      const LARGE = rawCounts ? toCount(rawCounts.LARGE, derivedCounts.LARGE) : derivedCounts.LARGE;
+      const total = rawCounts
+        ? toCount(rawCounts.total, SMALL + MEDIUM + LARGE)
+        : SMALL + MEDIUM + LARGE;
+
+      const nextExpiresAt =
+        normalizeExpiresAt(entry.nextExpiresAt) ?? computeEarliestExpiry(entryStands);
+
+      byAirport[icao] = {
+        icao,
+        counts: { SMALL, MEDIUM, LARGE, total },
+        nextExpiresAt,
+        stands: entryStands,
+      };
+    }
+  }
+
+  // Group any flat stands not already represented in byAirport
+  const groupedMissing = new Map<string, DeatStand[]>();
+  for (const s of flatStands) {
+    const existing = byAirport[s.locationIcao];
+    if (!existing) {
+      const list = groupedMissing.get(s.locationIcao);
+      if (list) list.push(s);
+      else groupedMissing.set(s.locationIcao, [s]);
+    } else if (existing.stands.length === 0) {
+      const list = groupedMissing.get(s.locationIcao);
+      if (list) list.push(s);
+      else groupedMissing.set(s.locationIcao, [s]);
+    }
+  }
+  groupedMissing.forEach((standsList, icao) => {
+    const existing = byAirport[icao];
+    const derived = computeCountsFromStands(standsList);
+    byAirport[icao] = {
+      icao,
+      counts: existing ? existing.counts : derived,
+      nextExpiresAt: existing?.nextExpiresAt ?? computeEarliestExpiry(standsList),
+      stands: standsList,
+    };
+  });
+
+  // Ensure flat stands array is populated even if only byAirport was supplied
+  const finalFlatStands =
+    flatStands.length > 0
+      ? flatStands
+      : Object.values(byAirport).flatMap((summary) => summary.stands);
+
+  return { stands: finalFlatStands, byAirport };
+}
+
+export function pingDeatLoader(timeoutMs = 1500): Promise<DeatLoaderPingResult> {
+  ensurePassiveMetaListener();
+
+  if (typeof window === 'undefined' || !isOnDeatLoaderOrigin()) {
+    return Promise.resolve({
+      installed: false,
+      connected: false,
+      supportsStands: false,
+    });
+  }
+
+  return new Promise((resolve) => {
+    const requestId = `ping_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const timer = window.setTimeout(() => {
+      window.removeEventListener('message', onMessage);
+      const edition = readDatasetEdition() ?? cachedEdition;
+      const supportsStands = hasDeatLoaderStandsCapability();
+      resolve({
+        installed: Boolean(edition),
+        connected: false,
+        edition,
+        capabilities: cachedCapabilities,
+        supportsStands,
+      });
+    }, timeoutMs);
+
+    function onMessage(event: MessageEvent) {
+      if (event.source !== window || event.origin !== DEAT_MAP_ORIGIN) return;
+      const msg = event.data as Record<string, unknown> | null;
+      if (!msg || msg.source !== 'deat-loader-extension') return;
+      if (msg.type !== 'DEAT_MAP_PONG' && msg.type !== 'DEAT_LOADER_READY') return;
+      if (msg.type === 'DEAT_MAP_PONG' && msg.requestId && msg.requestId !== requestId) return;
+
+      window.clearTimeout(timer);
+      window.removeEventListener('message', onMessage);
+      updateCachedLoaderMeta(msg);
+
+      const edition =
+        (typeof msg.edition === 'string' && msg.edition.trim()
+          ? msg.edition.trim().toLowerCase()
+          : undefined) ??
+        readDatasetEdition() ??
+        cachedEdition;
+      const capabilities =
+        msg.capabilities && typeof msg.capabilities === 'object'
+          ? (msg.capabilities as DeatLoaderCapabilities)
+          : cachedCapabilities;
+      const supportsStands =
+        edition === 'admin' || capabilities?.stands === true || hasDeatLoaderStandsCapability();
+
+      resolve({
+        installed: true,
+        connected: Boolean(msg.connected),
+        edition,
+        version: typeof msg.version === 'string' ? msg.version : undefined,
+        capabilities,
+        supportsStands,
+      });
+    }
+
+    window.addEventListener('message', onMessage);
+    window.postMessage(
+      { source: 'deat-map-app', type: 'DEAT_MAP_PING', requestId },
+      DEAT_MAP_ORIGIN,
+    );
+  });
 }
 
 export function fetchDeatFleetFromLoader({
@@ -31,6 +378,8 @@ export function fetchDeatFleetFromLoader({
   force?: boolean;
   timeoutMs?: number;
 } = {}): Promise<DeatLoaderFleetResult> {
+  ensurePassiveMetaListener();
+
   if (typeof window === 'undefined') {
     return Promise.resolve({
       installed: false,
@@ -85,6 +434,7 @@ export function fetchDeatFleetFromLoader({
 
       window.clearTimeout(timer);
       window.removeEventListener('message', onMessage);
+      updateCachedLoaderMeta(msg);
 
       const rawList = Array.isArray(msg.aircrafts) ? msg.aircrafts : [];
       const sanitizedRoster = sanitizeFleetPayload({ aircrafts: rawList });
@@ -109,9 +459,129 @@ export function fetchDeatFleetFromLoader({
   });
 }
 
+export async function fetchDeatStandsFromLoader({
+  force = false,
+  timeoutMs = 4500,
+}: {
+  force?: boolean;
+  timeoutMs?: number;
+} = {}): Promise<DeatLoaderStandsResult> {
+  ensurePassiveMetaListener();
+
+  if (typeof window === 'undefined') {
+    return {
+      installed: false,
+      supported: false,
+      connected: false,
+      inDeatAirline: false,
+      fetchedAt: null,
+      stands: [],
+      byAirport: {},
+      error: 'Browser window unavailable.',
+    };
+  }
+
+  if (!isOnDeatLoaderOrigin()) {
+    return {
+      installed: false,
+      supported: false,
+      connected: false,
+      inDeatAirline: false,
+      fetchedAt: null,
+      stands: [],
+      byAirport: {},
+      wrongOrigin: true,
+      error: null,
+    };
+  }
+
+  let supportsStands = hasDeatLoaderStandsCapability();
+  let edition = readDatasetEdition() ?? cachedEdition;
+
+  if (!supportsStands) {
+    const ping = await pingDeatLoader(1500);
+    supportsStands = ping.supportsStands;
+    edition = ping.edition ?? edition;
+    if (!supportsStands) {
+      return {
+        installed: ping.installed,
+        supported: false,
+        connected: ping.connected,
+        inDeatAirline: false,
+        edition,
+        fetchedAt: null,
+        stands: [],
+        byAirport: {},
+        error: null,
+      };
+    }
+  }
+
+  return new Promise((resolve) => {
+    const requestId = `stands_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const timer = window.setTimeout(() => {
+      window.removeEventListener('message', onMessage);
+      resolve({
+        installed: true,
+        supported: true,
+        connected: false,
+        inDeatAirline: false,
+        edition,
+        fetchedAt: null,
+        stands: [],
+        byAirport: {},
+        error: 'DEAT Loader timed out while fetching stands.',
+      });
+    }, timeoutMs);
+
+    function onMessage(event: MessageEvent) {
+      if (event.source !== window || event.origin !== DEAT_MAP_ORIGIN) return;
+      const msg = event.data as Record<string, unknown> | null;
+      if (
+        !msg ||
+        msg.source !== 'deat-loader-extension' ||
+        msg.type !== 'DEAT_MAP_STANDS_RESULT'
+      ) {
+        return;
+      }
+      if (msg.requestId !== requestId) return;
+
+      window.clearTimeout(timer);
+      window.removeEventListener('message', onMessage);
+      updateCachedLoaderMeta(msg);
+
+      const { stands, byAirport } = sanitizeStandsPayload(msg);
+      const errMsg = typeof msg.error === 'string' && msg.error.trim() ? msg.error.trim() : null;
+      const connected = msg.connected !== undefined ? Boolean(msg.connected) : !errMsg;
+      const inDeatAirline =
+        msg.inDeatAirline !== undefined ? Boolean(msg.inDeatAirline) : connected;
+
+      resolve({
+        installed: true,
+        supported: true,
+        connected,
+        inDeatAirline,
+        edition: readDatasetEdition() ?? cachedEdition ?? edition,
+        fetchedAt: typeof msg.fetchedAt === 'number' ? msg.fetchedAt : Date.now(),
+        stands,
+        byAirport,
+        error: errMsg,
+      });
+    }
+
+    window.addEventListener('message', onMessage);
+    window.postMessage(
+      { source: 'deat-map-app', type: 'DEAT_MAP_GET_STANDS', requestId, force },
+      DEAT_MAP_ORIGIN,
+    );
+  });
+}
+
 export function onDeatLoaderStateChange(
   callback: (state: DeatLoaderStateEvent) => void,
 ): () => void {
+  ensurePassiveMetaListener();
+
   if (typeof window === 'undefined' || !isOnDeatLoaderOrigin()) {
     return () => {};
   }
@@ -122,11 +592,19 @@ export function onDeatLoaderStateChange(
     if (
       msg &&
       msg.source === 'deat-loader-extension' &&
-      (msg.type === 'DEAT_LOADER_READY' || msg.type === 'DEAT_LOADER_CONNECTION_CHANGED')
+      (msg.type === 'DEAT_LOADER_READY' ||
+        msg.type === 'DEAT_LOADER_CONNECTION_CHANGED' ||
+        msg.type === 'DEAT_MAP_PONG')
     ) {
+      updateCachedLoaderMeta(msg);
       callback({
         connected: Boolean(msg.connected),
         version: typeof msg.version === 'string' ? msg.version : undefined,
+        edition: typeof msg.edition === 'string' ? msg.edition.trim().toLowerCase() : cachedEdition,
+        capabilities:
+          msg.capabilities && typeof msg.capabilities === 'object'
+            ? (msg.capabilities as DeatLoaderCapabilities)
+            : cachedCapabilities,
       });
     }
   }

@@ -8,6 +8,7 @@ import {
   MapPin,
   Plane,
   Redo2,
+  RefreshCw,
   RotateCcw,
   Search,
   Tags,
@@ -19,12 +20,15 @@ import {
 import {
   AdminWorkspace,
   Airport,
+  AirportStandsSummary,
   CONTINENTS,
   DEFAULT_ROUTE_COLOR,
+  DeatStand,
   FleetAircraft,
   NetworkData,
   RouteSector,
   SANDBOX_COLOR_PRESETS,
+  StandSize,
 } from '../types/network';
 import {
   computeRouteCountMap,
@@ -41,9 +45,97 @@ import {
   collectKnownRouteTypes,
   resolveFleetForRoute,
 } from '../utils/fleetUtils';
+import {
+  fetchDeatStandsFromLoader,
+  onDeatLoaderStateChange,
+  parseStandExpiryMs,
+} from '../services/deatLoaderService';
 import { PickedCoordinates } from './NetworkMap';
 
-type AirportSortField = 'city' | 'code' | 'region' | 'role' | 'connections' | 'status';
+type AirportSortField = 'city' | 'code' | 'region' | 'stands' | 'connections' | 'status';
+
+const STAND_SIZE_ORDER: Record<StandSize, number> = {
+  SMALL: 0,
+  MEDIUM: 1,
+  LARGE: 2,
+};
+
+const STAND_SIZE_META: Record<
+  StandSize,
+  {
+    label: string;
+    short: string;
+    countClass: string;
+    zeroClass: string;
+    badgeClass: string;
+    highlightRowClass: string;
+  }
+> = {
+  SMALL: {
+    label: 'Small',
+    short: 'S',
+    countClass: 'text-slate-600 dark:text-slate-300',
+    zeroClass: 'text-slate-400/55 dark:text-slate-500/45',
+    badgeClass:
+      'border-slate-400/40 bg-slate-500/15 text-slate-700 dark:text-slate-300',
+    highlightRowClass: 'bg-slate-500/[0.08] dark:bg-slate-400/[0.10]',
+  },
+  MEDIUM: {
+    label: 'Medium',
+    short: 'M',
+    countClass: 'text-orange-600 dark:text-orange-400',
+    zeroClass: 'text-orange-500/35 dark:text-orange-400/30',
+    badgeClass:
+      'border-orange-500/40 bg-orange-500/15 text-orange-700 dark:text-orange-300',
+    highlightRowClass: 'bg-orange-500/[0.08] dark:bg-orange-400/[0.11]',
+  },
+  LARGE: {
+    label: 'Large',
+    short: 'L',
+    countClass: 'text-purple-600 dark:text-purple-400',
+    zeroClass: 'text-purple-500/35 dark:text-purple-400/30',
+    badgeClass:
+      'border-purple-500/40 bg-purple-500/15 text-purple-700 dark:text-purple-300',
+    highlightRowClass: 'bg-purple-500/[0.08] dark:bg-purple-400/[0.11]',
+  },
+};
+
+function formatStandExpiryDisplay(stand: DeatStand): {
+  text: string;
+  tone: 'expired' | 'soon' | 'normal' | 'owned' | 'none';
+} {
+  const ms = parseStandExpiryMs(stand.expiresAt);
+  if (ms === null) {
+    if (stand.isOwner && !stand.isRented) {
+      return { text: 'Owned (No expiry)', tone: 'owned' };
+    }
+    return { text: 'No expiry', tone: 'none' };
+  }
+
+  let dateStr: string;
+  try {
+    dateStr = new Intl.DateTimeFormat(undefined, {
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(new Date(ms));
+  } catch {
+    dateStr = new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
+  }
+
+  const diffMs = ms - Date.now();
+  if (diffMs <= 0) {
+    return { text: `${dateStr} · Expired`, tone: 'expired' };
+  }
+  if (diffMs < 48 * 3600 * 1000) {
+    const hrs = Math.max(1, Math.ceil(diffMs / 3_600_000));
+    return { text: `${dateStr} (${hrs}h)`, tone: 'soon' };
+  }
+  const days = Math.ceil(diffMs / 86_400_000);
+  return { text: `${dateStr} (${days}d)`, tone: 'normal' };
+}
 type RouteSortField =
   | 'color'
   | 'origin'
@@ -172,6 +264,19 @@ export function NetworkEditorModal({
   const [bulkCargoHop, setBulkCargoHop] = useState<'keep' | 'on' | 'off'>('keep');
   const [bulkStatus, setBulkStatus] = useState<'keep' | 'active' | 'inactive'>('keep');
 
+  // Admin DEAT Loader Stands state (in-memory only)
+  const [standsByAirport, setStandsByAirport] = useState<Record<string, AirportStandsSummary>>({});
+  const [standsSupported, setStandsSupported] = useState(false);
+  const [standsLoaded, setStandsLoaded] = useState(false);
+  const [standsLoading, setStandsLoading] = useState(false);
+  const [standsPopover, setStandsPopover] = useState<{
+    icao: string;
+    city: string;
+    highlightSize: StandSize | null;
+    anchorRect: { top: number; bottom: number; left: number; right: number };
+  } | null>(null);
+  const standsPopoverCloseTimerRef = useRef<number | null>(null);
+
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -201,8 +306,61 @@ export function NetworkEditorModal({
     if (!open) {
       setConfirmBulkDeleteAirports(false);
       setConfirmBulkDeleteRoutes(false);
+      setStandsPopover(null);
+      if (standsPopoverCloseTimerRef.current !== null) {
+        window.clearTimeout(standsPopoverCloseTimerRef.current);
+        standsPopoverCloseTimerRef.current = null;
+      }
     }
   }, [open]);
+
+  // Fetch Pilops stands via Admin DEAT Loader when Network Editor is open
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+
+    const pullStands = async (force: boolean) => {
+      setStandsLoading(true);
+      try {
+        const res = await fetchDeatStandsFromLoader({ force, timeoutMs: 4500 });
+        if (cancelled) return;
+        setStandsSupported(res.supported);
+        if (res.supported && res.connected && !res.error) {
+          setStandsByAirport(res.byAirport);
+          setStandsLoaded(true);
+        }
+      } catch {
+        // Silent failure if admin loader is unavailable
+      } finally {
+        if (!cancelled) setStandsLoading(false);
+      }
+    };
+
+    pullStands(false);
+
+    const unsubscribe = onDeatLoaderStateChange((state) => {
+      const canStands = state.edition === 'admin' || state.capabilities?.stands === true;
+      if (canStands && state.connected) {
+        pullStands(false);
+      } else if (!state.connected) {
+        setStandsByAirport({});
+        setStandsLoaded(false);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [open]);
+
+  useEffect(() => {
+    return () => {
+      if (standsPopoverCloseTimerRef.current !== null) {
+        window.clearTimeout(standsPopoverCloseTimerRef.current);
+      }
+    };
+  }, []);
 
   // Populate coordinates picked from the map
   useEffect(() => {
@@ -298,6 +456,12 @@ export function NetworkEditorModal({
     if (apSortField) {
       const dir = apSortDir === 'desc' ? -1 : 1;
       list.sort((a, b) => {
+        if (apSortField === 'stands') {
+          const as = standsByAirport[a.icao]?.counts.total ?? 0;
+          const bs = standsByAirport[b.icao]?.counts.total ?? 0;
+          if (as !== bs) return (as - bs) * dir;
+          return formatCityName(a.city).localeCompare(formatCityName(b.city));
+        }
         if (apSortField === 'connections') {
           const ac = activeConnectionCounts.get(a.icao) || 0;
           const bc = activeConnectionCounts.get(b.icao) || 0;
@@ -315,9 +479,6 @@ export function NetworkEditorModal({
         } else if (apSortField === 'region') {
           av = a.continent.toLowerCase();
           bv = b.continent.toLowerCase();
-        } else if (apSortField === 'role') {
-          av = a.isHub ? 'hub' : 'airport';
-          bv = b.isHub ? 'hub' : 'airport';
         } else if (apSortField === 'status') {
           av = a.active === false ? 'inactive' : 'active';
           bv = b.active === false ? 'inactive' : 'active';
@@ -326,7 +487,7 @@ export function NetworkEditorModal({
       });
     }
     return list;
-  }, [draft.airports, activeConnectionCounts, apSearch, apSortField, apSortDir]);
+  }, [draft.airports, activeConnectionCounts, standsByAirport, apSearch, apSortField, apSortDir]);
 
   const knownRouteGroups = useMemo(
     () => collectKnownRouteGroups(draft.routes, fleetAircraft),
@@ -466,6 +627,61 @@ export function NetworkEditorModal({
   }, [draft.routes, selectedAirportIcaos]);
 
   if (!open) return null;
+
+  const cancelCloseStandsPopover = () => {
+    if (standsPopoverCloseTimerRef.current !== null) {
+      window.clearTimeout(standsPopoverCloseTimerRef.current);
+      standsPopoverCloseTimerRef.current = null;
+    }
+  };
+
+  const scheduleCloseStandsPopover = () => {
+    cancelCloseStandsPopover();
+    standsPopoverCloseTimerRef.current = window.setTimeout(() => {
+      setStandsPopover(null);
+      standsPopoverCloseTimerRef.current = null;
+    }, 120);
+  };
+
+  const openStandsPopover = (
+    icao: string,
+    city: string,
+    highlightSize: StandSize | null,
+    el: HTMLElement,
+  ) => {
+    cancelCloseStandsPopover();
+    const rect = el.getBoundingClientRect();
+    setStandsPopover({
+      icao,
+      city,
+      highlightSize,
+      anchorRect: {
+        top: rect.top,
+        bottom: rect.bottom,
+        left: rect.left,
+        right: rect.right,
+      },
+    });
+  };
+
+  const handleRefreshStands = async () => {
+    if (standsLoading) return;
+    setStandsLoading(true);
+    try {
+      const res = await fetchDeatStandsFromLoader({ force: true, timeoutMs: 5000 });
+      setStandsSupported(res.supported);
+      if (res.supported && res.connected && !res.error) {
+        setStandsByAirport(res.byAirport);
+        setStandsLoaded(true);
+      } else if (res.error) {
+        onNotify('warning', res.error);
+      }
+    } catch {
+      onNotify('warning', 'Could not refresh stands from DEAT Loader.');
+    } finally {
+      setStandsLoading(false);
+    }
+  };
 
   const resetAirportForm = () => {
     setEditingAirportIcao(null);
@@ -1176,12 +1392,29 @@ export function NetworkEditorModal({
               } flex-col min-h-0 rounded border border-[var(--border)] bg-[var(--surface)] p-3 gap-2.5 overflow-hidden`}
             >
               <div className="flex items-center justify-between gap-2">
-                <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-[var(--ink-secondary)]">
-                  Airports &amp; Hubs{' '}
-                  <span className="tabular-nums text-[var(--ink-muted)]">
-                    ({draft.airports.length})
-                  </span>
-                </h3>
+                <div className="flex items-center gap-2 min-w-0">
+                  <h3 className="font-mono text-xs font-bold uppercase tracking-wider text-[var(--ink-secondary)]">
+                    Airports &amp; Hubs{' '}
+                    <span className="tabular-nums text-[var(--ink-muted)]">
+                      ({draft.airports.length})
+                    </span>
+                  </h3>
+                  {standsSupported && (
+                    <button
+                      type="button"
+                      onClick={handleRefreshStands}
+                      disabled={standsLoading}
+                      title="Refresh airport stands from DEAT Loader"
+                      className="inline-flex h-5 items-center gap-1 rounded border border-[var(--border)] bg-[var(--surface-alt)] px-1.5 font-mono text-[9.5px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)] hover:border-[var(--border-strong)] disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-2.5 w-2.5 ${standsLoading ? 'animate-spin' : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>Stands</span>
+                    </button>
+                  )}
+                </div>
                 {editingAirportIcao && (
                   <button
                     type="button"
@@ -1440,18 +1673,23 @@ export function NetworkEditorModal({
               )}
 
               {/* Airport Table */}
-              <div className="flex-1 min-h-[160px] overflow-y-auto overflow-x-auto rounded border border-[var(--border)]">
+              <div
+                onScroll={() => {
+                  if (standsPopover) setStandsPopover(null);
+                }}
+                className="flex-1 min-h-[160px] overflow-y-auto overflow-x-auto rounded border border-[var(--border)]"
+              >
                 <table className="w-full min-w-[568px] sm:min-w-0 table-fixed border-collapse text-xs">
                   <colgroup>
                     <col className="w-[28px]" />
                     <col className="w-[22%]" />
                     <col className="w-[50px]" />
-                    <col className="w-[15%]" />
-                    <col className="w-[62px]" />
-                    <col className="w-[50px]" />
+                    <col className="w-[14%]" />
+                    <col className="w-[82px]" />
+                    <col className="w-[46px]" />
                     <col className="w-[64px]" />
                     <col />
-                    <col className="w-[54px]" />
+                    <col className="w-[34px]" />
                   </colgroup>
                   <thead className="sticky top-0 z-10 bg-[var(--surface-alt)]">
                     <tr className="border-b border-[var(--border)]">
@@ -1469,7 +1707,7 @@ export function NetworkEditorModal({
                           ['city', 'City'],
                           ['code', 'Code'],
                           ['region', 'Region'],
-                          ['role', 'Role'],
+                          ['stands', 'Stands'],
                           ['connections', 'Conn.'],
                           ['status', 'Status'],
                         ] as Array<[AirportSortField, string]>
@@ -1484,7 +1722,11 @@ export function NetworkEditorModal({
                             type="button"
                             onClick={() => toggleAirportSort(field)}
                             title={
-                              field === 'connections' ? 'Sort by active connections' : undefined
+                              field === 'connections'
+                                ? 'Sort by active connections'
+                                : field === 'stands'
+                                  ? 'Sort by total stands (Small: grey · Medium: orange · Large: purple)'
+                                  : undefined
                             }
                             className={`inline-flex items-center gap-0.5 font-mono text-[10px] font-bold uppercase tracking-wide ${
                               apSortField === field
@@ -1504,8 +1746,8 @@ export function NetworkEditorModal({
                       <th className="px-1.5 py-2 text-left font-mono text-[10px] font-bold uppercase text-[var(--ink-muted)] whitespace-nowrap">
                         Remarks
                       </th>
-                      <th className="px-1.5 py-2 text-right font-mono text-[10px] font-bold uppercase text-[var(--ink-muted)] whitespace-nowrap">
-                        Actions
+                      <th className="px-1 py-2 text-center font-mono text-[10px] font-bold uppercase text-[var(--ink-muted)] whitespace-nowrap">
+                        <span className="sr-only">Delete</span>
                       </th>
                     </tr>
                   </thead>
@@ -1527,6 +1769,13 @@ export function NetworkEditorModal({
                         const isChecked = selectedAirportIcaos.has(a.icao);
                         const cityName = formatCityName(a.city);
                         const connCount = activeConnectionCounts.get(a.icao) || 0;
+                        const standSummary = standsByAirport[a.icao];
+                        const standCounts = standSummary?.counts ?? {
+                          SMALL: 0,
+                          MEDIUM: 0,
+                          LARGE: 0,
+                          total: 0,
+                        };
                         return (
                           <tr
                             key={a.icao}
@@ -1566,11 +1815,38 @@ export function NetworkEditorModal({
                             >
                               {a.continent}
                             </td>
-                            <td className="px-1.5 py-1.5 font-mono text-[10.5px] whitespace-nowrap">
-                              {a.isHub ? (
-                                <span className="font-bold text-[#EE1C25]">Hub</span>
+                            <td className="px-1.5 py-1.5 whitespace-nowrap">
+                              {standsLoaded ? (
+                                <div
+                                  onMouseEnter={(e) =>
+                                    openStandsPopover(a.icao, cityName, null, e.currentTarget)
+                                  }
+                                  onMouseLeave={scheduleCloseStandsPopover}
+                                  className="inline-flex items-center gap-1.5 rounded px-1 py-0.5 font-mono text-[11px] font-bold tabular-nums hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors"
+                                >
+                                  {(['SMALL', 'MEDIUM', 'LARGE'] as StandSize[]).map((sz) => {
+                                    const val = standCounts[sz];
+                                    const meta = STAND_SIZE_META[sz];
+                                    return (
+                                      <span
+                                        key={sz}
+                                        onMouseEnter={(e) => {
+                                          const parent = e.currentTarget.parentElement ?? e.currentTarget;
+                                          openStandsPopover(a.icao, cityName, sz, parent);
+                                        }}
+                                        className={`min-w-[14px] text-center ${
+                                          val > 0 ? meta.countClass : meta.zeroClass
+                                        }`}
+                                      >
+                                        {val}
+                                      </span>
+                                    );
+                                  })}
+                                </div>
                               ) : (
-                                <span className="text-[var(--ink-muted)]">Airport</span>
+                                <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+                                  {standsLoading ? '…' : '—'}
+                                </span>
                               )}
                             </td>
                             <td
@@ -1605,16 +1881,18 @@ export function NetworkEditorModal({
                             >
                               {a.remarks || '—'}
                             </td>
-                            <td className="px-1.5 py-1.5 text-right whitespace-nowrap">
+                            <td className="px-1 py-1.5 text-center whitespace-nowrap">
                               <button
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   handleDeleteAirport(a.icao);
                                 }}
-                                className="rounded border border-red-500/35 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--err)] hover:bg-red-500/10"
+                                title={`Delete ${cityName} (${a.icao})`}
+                                aria-label={`Delete ${cityName} (${a.icao})`}
+                                className="inline-flex h-6 w-6 items-center justify-center rounded border border-red-500/35 text-[var(--err)] hover:bg-red-500/10 transition-colors"
                               >
-                                Delete
+                                <X className="h-3.5 w-3.5" aria-hidden="true" />
                               </button>
                             </td>
                           </tr>
@@ -2197,7 +2475,7 @@ export function NetworkEditorModal({
                     <col className="w-[74px]" />
                     <col className="w-[62px]" />
                     <col />
-                    <col className="w-[54px]" />
+                    <col className="w-[34px]" />
                   </colgroup>
                   <thead className="sticky top-0 z-10 bg-[var(--surface-alt)]">
                     <tr className="border-b border-[var(--border)]">
@@ -2257,8 +2535,8 @@ export function NetworkEditorModal({
                       <th className="px-1.5 py-2 text-left font-mono text-[10px] font-bold uppercase text-[var(--ink-muted)] whitespace-nowrap">
                         Remarks
                       </th>
-                      <th className="px-1.5 py-2 text-right font-mono text-[10px] font-bold uppercase text-[var(--ink-muted)] whitespace-nowrap">
-                        Actions
+                      <th className="px-1 py-2 text-center font-mono text-[10px] font-bold uppercase text-[var(--ink-muted)] whitespace-nowrap">
+                        <span className="sr-only">Delete</span>
                       </th>
                     </tr>
                   </thead>
@@ -2459,16 +2737,18 @@ export function NetworkEditorModal({
                             >
                               {r.remarks || '—'}
                             </td>
-                            <td className="px-1.5 py-1.5 text-right whitespace-nowrap">
+                            <td className="px-1 py-1.5 text-center whitespace-nowrap">
                               <button
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   handleDeleteRoute(origIdx);
                                 }}
-                                className="rounded border border-red-500/35 px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--err)] hover:bg-red-500/10"
+                                title={`Delete route ${r.origin} to ${r.dest}`}
+                                aria-label={`Delete route ${r.origin} to ${r.dest}`}
+                                className="inline-flex h-6 w-6 items-center justify-center rounded border border-red-500/35 text-[var(--err)] hover:bg-red-500/10 transition-colors"
                               >
-                                Delete
+                                <X className="h-3.5 w-3.5" aria-hidden="true" />
                               </button>
                             </td>
                           </tr>
@@ -2576,6 +2856,123 @@ export function NetworkEditorModal({
           </div>
         </div>
       </div>
+
+      {/* Floating Stands Expiry Hover Window */}
+      {standsPopover && (() => {
+        const summary = standsByAirport[standsPopover.icao];
+        const counts = summary?.counts ?? { SMALL: 0, MEDIUM: 0, LARGE: 0, total: 0 };
+        const sortedStands = [...(summary?.stands ?? [])].sort((a, b) => {
+          const sizeDiff = STAND_SIZE_ORDER[a.size] - STAND_SIZE_ORDER[b.size];
+          if (sizeDiff !== 0) return sizeDiff;
+          const ams = parseStandExpiryMs(a.expiresAt) ?? Number.POSITIVE_INFINITY;
+          const bms = parseStandExpiryMs(b.expiresAt) ?? Number.POSITIVE_INFINITY;
+          if (ams !== bms) return ams - bms;
+          return a.name.localeCompare(b.name);
+        });
+
+        const popoverWidth = 310;
+        const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1280;
+        const viewportH = typeof window !== 'undefined' ? window.innerHeight : 800;
+        const left = Math.min(
+          Math.max(12, standsPopover.anchorRect.left - 24),
+          Math.max(12, viewportW - popoverWidth - 12),
+        );
+        const spaceBelow = viewportH - standsPopover.anchorRect.bottom - 14;
+        const openAbove = spaceBelow < 220 && standsPopover.anchorRect.top > 220;
+        const posStyle: React.CSSProperties = openAbove
+          ? {
+              left,
+              bottom: viewportH - standsPopover.anchorRect.top + 6,
+              width: popoverWidth,
+            }
+          : {
+              left,
+              top: standsPopover.anchorRect.bottom + 6,
+              width: popoverWidth,
+            };
+
+        return (
+          <div
+            role="tooltip"
+            style={posStyle}
+            onMouseEnter={cancelCloseStandsPopover}
+            onMouseLeave={scheduleCloseStandsPopover}
+            className="fixed z-[140] overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-xl text-xs"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-alt)] px-3 py-2">
+              <div className="min-w-0 truncate">
+                <span className="font-mono text-[11px] font-bold text-[var(--ink)]">
+                  {standsPopover.icao}
+                </span>
+                <span className="ml-1.5 text-[11px] text-[var(--ink-secondary)]">
+                  {standsPopover.city}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 font-mono text-[10.5px] font-bold tabular-nums shrink-0">
+                <span className={counts.SMALL > 0 ? STAND_SIZE_META.SMALL.countClass : STAND_SIZE_META.SMALL.zeroClass}>
+                  {counts.SMALL}S
+                </span>
+                <span className={counts.MEDIUM > 0 ? STAND_SIZE_META.MEDIUM.countClass : STAND_SIZE_META.MEDIUM.zeroClass}>
+                  {counts.MEDIUM}M
+                </span>
+                <span className={counts.LARGE > 0 ? STAND_SIZE_META.LARGE.countClass : STAND_SIZE_META.LARGE.zeroClass}>
+                  {counts.LARGE}L
+                </span>
+              </div>
+            </div>
+
+            {sortedStands.length === 0 ? (
+              <div className="px-3 py-3 text-[11px] text-[var(--ink-muted)]">
+                No stands at this airport.
+              </div>
+            ) : (
+              <div className="max-h-[260px] overflow-y-auto divide-y divide-[var(--border)]">
+                {sortedStands.map((stand) => {
+                  const meta = STAND_SIZE_META[stand.size];
+                  const expiry = formatStandExpiryDisplay(stand);
+                  const isHighlighted = standsPopover.highlightSize === stand.size;
+                  const expiryToneClass =
+                    expiry.tone === 'expired'
+                      ? 'text-[var(--err)] font-semibold'
+                      : expiry.tone === 'soon'
+                        ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                        : expiry.tone === 'owned'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-[var(--ink-secondary)]';
+                  return (
+                    <div
+                      key={stand.id}
+                      className={`flex items-center justify-between gap-2 px-3 py-1.5 ${
+                        isHighlighted ? meta.highlightRowClass : ''
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border font-mono text-[9.5px] font-bold ${meta.badgeClass}`}
+                          title={meta.label}
+                        >
+                          {meta.short}
+                        </span>
+                        <span
+                          className="truncate text-[11px] font-medium text-[var(--ink)]"
+                          title={stand.name}
+                        >
+                          {stand.name}
+                        </span>
+                      </div>
+                      <span
+                        className={`shrink-0 font-mono text-[10px] tabular-nums whitespace-nowrap ${expiryToneClass}`}
+                      >
+                        {expiry.text}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })()}
     </div>
   );
 }
