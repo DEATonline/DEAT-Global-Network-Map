@@ -58,16 +58,16 @@ export function FleetLivePanel({
           type="button"
           onClick={onConnectPilops}
           disabled={connecting}
-          title="Connect your Pilops account via DEAT Loader to load live fleet positions"
-          className="flex w-full items-center justify-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)]/95 px-3 py-2 font-mono text-[11px] font-bold text-[var(--ink)] shadow-[0_8px_20px_-6px_rgba(0,0,0,0.18)] backdrop-blur-md hover:border-[#EE1C25]/55 hover:bg-[var(--surface)] disabled:opacity-65 transition-colors cursor-pointer"
+          title="Connect your Pilops account via DEAT Loader to load live fleet positions and airline data"
+          className="flex w-full items-center justify-center gap-2 rounded-lg border border-white/20 bg-[#EE1C25] px-4 py-3 font-mono text-xs font-bold leading-snug text-white shadow-[0_10px_24px_-6px_rgba(238,28,37,0.55),0_2px_8px_rgba(0,0,0,0.22)] hover:bg-[#d8161f] active:scale-[0.98] disabled:opacity-70 transition-[background-color,transform,box-shadow] cursor-pointer text-center"
         >
           {connecting ? (
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[#EE1C25]" aria-hidden="true" />
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin" aria-hidden="true" />
           ) : (
-            <Link2 className="h-3.5 w-3.5 shrink-0 text-[#EE1C25]" aria-hidden="true" />
+            <Link2 className="h-4 w-4 shrink-0" aria-hidden="true" />
           )}
-          <span className="truncate">
-            {connecting ? 'Connecting Pilops...' : 'Connect Pilops'}
+          <span>
+            {connecting ? 'Connecting Pilops...' : 'Connect Pilops to Load All Data'}
           </span>
         </button>
       </div>
