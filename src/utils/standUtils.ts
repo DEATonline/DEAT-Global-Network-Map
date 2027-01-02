@@ -101,3 +101,23 @@ export function sortStandsBySizeAndExpiry(stands: DeatStand[]): DeatStand[] {
     return a.name.localeCompare(b.name);
   });
 }
+
+export function getExpiringStands(
+  stands: DeatStand[],
+  targetExpiresAt: string | number | null | undefined,
+): DeatStand[] {
+  const targetMs = parseStandExpiryMs(targetExpiresAt);
+  if (targetMs === null) return [];
+
+  return stands
+    .filter((stand) => {
+      const ms = parseStandExpiryMs(stand.expiresAt);
+      return ms !== null && Math.abs(ms - targetMs) < 1000;
+    })
+    .sort((a, b) => {
+      const sizeDiff = STAND_SIZE_ORDER[a.size] - STAND_SIZE_ORDER[b.size];
+      if (sizeDiff !== 0) return sizeDiff;
+      return a.name.localeCompare(b.name);
+    });
+}
+

@@ -31,6 +31,7 @@ import {
 import {
   formatStandExpiryDisplay,
   formatStandExpiryValue,
+  getExpiringStands,
   sortStandsBySizeAndExpiry,
   STAND_SIZE_META,
 } from '../utils/standUtils';
@@ -913,6 +914,7 @@ export function AirlineStandsModal({
                   ) : (
                     airportRows.map((row) => {
                       const nextExpiry = formatStandExpiryValue(row.nextExpiresAt);
+                      const expiringStands = getExpiringStands(row.stands, row.nextExpiresAt);
                       const expiryClass =
                         nextExpiry.tone === 'expired'
                           ? 'text-[var(--err)] font-semibold'
@@ -984,7 +986,27 @@ export function AirlineStandsModal({
                           <td
                             className={`px-3 py-2 font-mono text-[10.5px] tabular-nums whitespace-nowrap ${expiryClass}`}
                           >
-                            {nextExpiry.text}
+                            <div className="inline-flex items-center gap-1.5">
+                              {expiringStands.length > 0 && (
+                                <span className="inline-flex items-center gap-0.5">
+                                  {expiringStands.map((stand) => {
+                                    const meta = STAND_SIZE_META[stand.size];
+                                    const title = `${meta.label} stand: ${stand.name}`;
+                                    return (
+                                      <span
+                                        key={stand.id}
+                                        title={title}
+                                        aria-label={title}
+                                        className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border font-mono text-[9.5px] font-bold leading-none ${meta.badgeClass}`}
+                                      >
+                                        {meta.short}
+                                      </span>
+                                    );
+                                  })}
+                                </span>
+                              )}
+                              <span>{nextExpiry.text}</span>
+                            </div>
                           </td>
                           <td className="px-3 py-2 whitespace-nowrap font-mono text-[10px] font-semibold">
                             {row.inNetwork ? (
