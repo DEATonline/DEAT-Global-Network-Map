@@ -224,6 +224,14 @@ export interface AirportStandsSummary {
   stands: DeatStand[];
 }
 
+export interface SavedAirlineEntry {
+  companyId: string;
+  companyName?: string;
+  companyIcao?: string;
+  lastFetchedAt: number;
+  addedByEmail?: string;
+}
+
 export interface ToastMessage {
   id: string;
   tone: 'info' | 'success' | 'warning' | 'error';

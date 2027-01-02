@@ -30,6 +30,7 @@ import {
   ParkedAircraftBadge,
   RouteSector,
   SandboxTool,
+  SavedAirlineEntry,
   StagingDocument,
   StagingInitMode,
   StagingLock,
@@ -73,8 +74,10 @@ import {
   publishFleetState,
   publishNetworkState,
   releaseStagingLock,
+  removeSavedAirline,
   renameNetworkSlot,
   restoreLiveFromBackup,
+  sanitizeSavedAirlinesList,
   saveNetworkSlot,
   saveStagingState,
   signInAdmin,
@@ -85,8 +88,10 @@ import {
   subscribeFleetState,
   subscribeNetworkSlots,
   subscribeNetworkState,
+  subscribeSavedAirlines,
   subscribeStagingLock,
   subscribeStagingState,
+  upsertSavedAirline,
 } from './services/firebaseService';
 import {
   fetchDeatFleetFromLoader,
@@ -127,6 +132,7 @@ const PREVIEW_STAGING_STORAGE_KEY = 'deat_preview_staging_v1';
 const PREVIEW_BACKUP_STORAGE_KEY = 'deat_preview_backup_v1';
 const PREVIEW_SLOTS_STORAGE_KEY = 'deat_preview_slots_v1';
 const PREVIEW_FLEET_STORAGE_KEY = 'deat_preview_fleet_v1';
+const SAVED_AIRLINES_STORAGE_KEY = 'deat_admin_recent_stand_companies_v1';
 const DARK_MODE_STORAGE_KEY = 'deat_dark_mode';
 const DISCORD_WELCOME_SEEN_KEY = 'deat_welcome_guide_seen_v2';
 
@@ -287,6 +293,16 @@ export default function App() {
   const [fleetDoc, setFleetDoc] = useState<FleetDocument | null>(null);
   const [fleetEditorOpen, setFleetEditorOpen] = useState(false);
   const [standsModalOpen, setStandsModalOpen] = useState(false);
+  const [savedAirlines, setSavedAirlines] = useState<SavedAirlineEntry[]>(() => {
+    try {
+      const raw = localStorage.getItem(SAVED_AIRLINES_STORAGE_KEY);
+      if (!raw) return [];
+      return sanitizeSavedAirlinesList(JSON.parse(raw));
+    } catch {
+      return [];
+    }
+  });
+  const [savedAirlinesPermissionError, setSavedAirlinesPermissionError] = useState(false);
   const [fleetDraft, setFleetDraft] = useState<FleetData>({ aircrafts: [] });
   const [fleetDraftFetchedAt, setFleetDraftFetchedAt] = useState<number | null>(null);
   const [fleetUndoStack, setFleetUndoStack] = useState<FleetData[]>([]);
@@ -693,12 +709,30 @@ export default function App() {
       },
     );
 
+    const unsubSavedAirlines = subscribeSavedAirlines(
+      (items) => {
+        setSavedAirlinesPermissionError(false);
+        setSavedAirlines(items);
+        try {
+          localStorage.setItem(SAVED_AIRLINES_STORAGE_KEY, JSON.stringify(items));
+        } catch {
+          // ignore storage errors
+        }
+      },
+      (code) => {
+        if (code.includes('PERMISSION')) {
+          setSavedAirlinesPermissionError(true);
+        }
+      },
+    );
+
     return () => {
       unsubStaging();
       unsubLock();
       unsubBackup();
       unsubSlots();
       unsubFleet();
+      unsubSavedAirlines();
     };
   }, [firebaseReady, currentUser]);
 
@@ -2556,6 +2590,84 @@ export default function App() {
     setStandsModalOpen(true);
   };
 
+  const persistLocalSavedAirlines = useCallback((items: SavedAirlineEntry[]) => {
+    try {
+      localStorage.setItem(SAVED_AIRLINES_STORAGE_KEY, JSON.stringify(items));
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const handleSaveAirline = useCallback(
+    async (entry: Omit<SavedAirlineEntry, 'addedByEmail'>) => {
+      const companyId = entry.companyId.trim();
+      if (!companyId) return;
+
+      // Optimistically update local state & fallback storage immediately
+      setSavedAirlines((prev) => {
+        const prevItem = prev.find((item) => item.companyId === companyId);
+        const merged = sanitizeSavedAirlinesList([
+          {
+            ...entry,
+            companyId,
+            companyName: entry.companyName ?? prevItem?.companyName,
+            companyIcao: entry.companyIcao ?? prevItem?.companyIcao,
+            addedByEmail: currentUser?.email ?? prevItem?.addedByEmail,
+          },
+          ...prev.filter((item) => item.companyId !== companyId),
+        ]);
+        persistLocalSavedAirlines(merged);
+        return merged;
+      });
+
+      if (!firebaseReady || !currentUser) return;
+      try {
+        const updated = await upsertSavedAirline(entry, currentUser);
+        setSavedAirlinesPermissionError(false);
+        setSavedAirlines(updated);
+        persistLocalSavedAirlines(updated);
+      } catch (err: unknown) {
+        const code =
+          typeof err === 'object' && err && 'code' in err
+            ? String((err as { code: unknown }).code).toUpperCase()
+            : '';
+        if (code.includes('PERMISSION')) {
+          setSavedAirlinesPermissionError(true);
+        }
+      }
+    },
+    [firebaseReady, currentUser, persistLocalSavedAirlines],
+  );
+
+  const handleRemoveSavedAirline = useCallback(
+    async (companyId: string) => {
+      setSavedAirlines((prev) => {
+        const next = prev.filter((item) => item.companyId !== companyId);
+        persistLocalSavedAirlines(next);
+        return next;
+      });
+
+      if (!firebaseReady || !currentUser) return;
+      try {
+        const updated = await removeSavedAirline(companyId, currentUser);
+        setSavedAirlinesPermissionError(false);
+        setSavedAirlines(updated);
+        persistLocalSavedAirlines(updated);
+      } catch (err: unknown) {
+        const code =
+          typeof err === 'object' && err && 'code' in err
+            ? String((err as { code: unknown }).code).toUpperCase()
+            : '';
+        if (code.includes('PERMISSION')) {
+          setSavedAirlinesPermissionError(true);
+        } else {
+          pushToast('warning', 'Could not remove saved airline from Firebase.');
+        }
+      }
+    },
+    [firebaseReady, currentUser, persistLocalSavedAirlines, pushToast],
+  );
+
   const handleUpdateFleetDraft = useCallback(
     (updater: (prev: FleetData) => FleetData, fetchedAt?: number | null) => {
       setFleetDraft((prev) => {
@@ -2786,6 +2898,7 @@ export default function App() {
     setFleetRedoStack([]);
     setFleetEditorOpen(false);
     setStandsModalOpen(false);
+    setSavedAirlinesPermissionError(false);
     setFleetRemoteConflict(false);
     setLatestRemoteFleet(null);
     setFleetPermissionError(false);
@@ -3610,7 +3723,12 @@ export default function App() {
       {isAdminUnlocked && (
         <AirlineStandsModal
           open={standsModalOpen}
+          firebaseReady={firebaseReady}
           airports={workspaceBaselineData.airports}
+          savedAirlines={savedAirlines}
+          savedAirlinesPermissionError={savedAirlinesPermissionError}
+          onSaveAirline={handleSaveAirline}
+          onRemoveSavedAirline={handleRemoveSavedAirline}
           onClose={() => setStandsModalOpen(false)}
           onNotify={pushToast}
         />

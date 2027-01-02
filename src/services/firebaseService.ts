@@ -28,6 +28,7 @@ import {
   FleetDocument,
   NetworkData,
   NetworkSaveSlot,
+  SavedAirlineEntry,
   StagingDocument,
   StagingHistoryEntry,
   StagingLock,
@@ -38,11 +39,14 @@ import { sanitizeFleetPayload } from '../utils/fleetUtils';
 const FIRESTORE_COLLECTION = 'networkState';
 const FIRESTORE_SLOTS_COLLECTION = 'networkSlots';
 const FIRESTORE_FLEET_COLLECTION = 'fleetState';
+const FIRESTORE_SAVED_AIRLINES_COLLECTION = 'savedAirlines';
 const FIRESTORE_LIVE_DOC_ID = 'default';
 const FIRESTORE_STAGING_DOC_ID = 'staging';
 const FIRESTORE_BACKUP_DOC_ID = 'backup';
 const FIRESTORE_LOCK_DOC_ID = 'stagingLock';
 const FIRESTORE_FLEET_DOC_ID = 'default';
+const FIRESTORE_SAVED_AIRLINES_DOC_ID = 'default';
+const MAX_SAVED_AIRLINES = 100;
 
 export const STAGING_LOCK_TTL_MS = 3 * 60_000;
 const MAX_HISTORY_ENTRIES = 15;
@@ -70,6 +74,7 @@ let backupDocRef: DocumentReference | null = null;
 let lockDocRef: DocumentReference | null = null;
 let slotsColRef: CollectionReference | null = null;
 let fleetDocRef: DocumentReference | null = null;
+let savedAirlinesDocRef: DocumentReference | null = null;
 
 function resolveFirebaseConfig(): FirebaseWebConfig | null {
   const fromWindow = typeof window !== 'undefined' ? window.FIREBASE_CONFIG : undefined;
@@ -121,6 +126,11 @@ export function initFirebaseClient(): boolean {
     lockDocRef = doc(dbInstance, FIRESTORE_COLLECTION, FIRESTORE_LOCK_DOC_ID);
     slotsColRef = collection(dbInstance, FIRESTORE_SLOTS_COLLECTION);
     fleetDocRef = doc(dbInstance, FIRESTORE_FLEET_COLLECTION, FIRESTORE_FLEET_DOC_ID);
+    savedAirlinesDocRef = doc(
+      dbInstance,
+      FIRESTORE_SAVED_AIRLINES_COLLECTION,
+      FIRESTORE_SAVED_AIRLINES_DOC_ID,
+    );
     return true;
   } catch (err) {
     console.error('Firebase init error:', err);
@@ -798,4 +808,172 @@ export async function publishFleetState(
     pilopsFetchedAt,
   };
 }
+
+export function sanitizeSavedAirlinesList(raw: unknown): SavedAirlineEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const byId = new Map<string, SavedAirlineEntry>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const companyId =
+      typeof obj.companyId === 'number' && Number.isFinite(obj.companyId)
+        ? String(obj.companyId)
+        : typeof obj.companyId === 'string'
+          ? obj.companyId.trim().slice(0, 80)
+          : '';
+    if (!companyId) continue;
+
+    const companyName =
+      typeof obj.companyName === 'string' && obj.companyName.trim()
+        ? obj.companyName.trim().slice(0, 80)
+        : undefined;
+    const companyIcao =
+      typeof obj.companyIcao === 'string' && obj.companyIcao.trim()
+        ? obj.companyIcao.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
+        : undefined;
+    const lastFetchedAt =
+      typeof obj.lastFetchedAt === 'number' && Number.isFinite(obj.lastFetchedAt)
+        ? obj.lastFetchedAt
+        : 0;
+    const addedByEmail =
+      typeof obj.addedByEmail === 'string' && obj.addedByEmail.trim()
+        ? obj.addedByEmail.trim().slice(0, 120)
+        : undefined;
+
+    const prev = byId.get(companyId);
+    if (!prev || lastFetchedAt >= prev.lastFetchedAt) {
+      byId.set(companyId, {
+        companyId,
+        ...(companyName ? { companyName } : prev?.companyName ? { companyName: prev.companyName } : {}),
+        ...(companyIcao ? { companyIcao } : prev?.companyIcao ? { companyIcao: prev.companyIcao } : {}),
+        lastFetchedAt,
+        ...(addedByEmail ? { addedByEmail } : {}),
+      });
+    }
+  }
+  return [...byId.values()]
+    .sort((a, b) => b.lastFetchedAt - a.lastFetchedAt)
+    .slice(0, MAX_SAVED_AIRLINES);
+}
+
+export function subscribeSavedAirlines(
+  onUpdate: (airlines: SavedAirlineEntry[]) => void,
+  onError?: (code: string) => void,
+): Unsubscribe {
+  if (!savedAirlinesDocRef) {
+    onUpdate([]);
+    return () => {};
+  }
+  return onSnapshot(
+    savedAirlinesDocRef,
+    (docSnap) => {
+      if (!docSnap.exists()) {
+        onUpdate([]);
+        return;
+      }
+      const data = docSnap.data() as Record<string, unknown>;
+      onUpdate(sanitizeSavedAirlinesList(data.airlines));
+    },
+    (err) => {
+      console.error('Firestore savedAirlines read error:', err);
+      if (onError) onError(err.code ? err.code.toUpperCase() : 'SAVED_AIRLINES_READ_ERR');
+    },
+  );
+}
+
+export async function upsertSavedAirline(
+  entry: Omit<SavedAirlineEntry, 'addedByEmail'>,
+  user: User | null,
+): Promise<SavedAirlineEntry[]> {
+  if (!dbInstance || !savedAirlinesDocRef) {
+    throw new Error('Firebase is not configured.');
+  }
+  if (!user) {
+    throw new Error('Please sign in with your admin account first.');
+  }
+
+  const companyId = entry.companyId.trim().slice(0, 80);
+  if (!companyId) return [];
+
+  const nowIso = new Date().toISOString();
+  const email = user.email || user.uid;
+
+  return runTransaction(dbInstance, async (tx) => {
+    const snap = await tx.get(savedAirlinesDocRef!);
+    const existing = snap.exists()
+      ? sanitizeSavedAirlinesList((snap.data() as Record<string, unknown>).airlines)
+      : [];
+
+    const prev = existing.find((item) => item.companyId === companyId);
+    const mergedEntry: SavedAirlineEntry = {
+      companyId,
+      ...(entry.companyName
+        ? { companyName: entry.companyName.trim().slice(0, 80) }
+        : prev?.companyName
+          ? { companyName: prev.companyName }
+          : {}),
+      ...(entry.companyIcao
+        ? {
+            companyIcao: entry.companyIcao
+              .trim()
+              .toUpperCase()
+              .replace(/[^A-Z0-9]/g, '')
+              .slice(0, 8),
+          }
+        : prev?.companyIcao
+          ? { companyIcao: prev.companyIcao }
+          : {}),
+      lastFetchedAt: entry.lastFetchedAt || Date.now(),
+      addedByEmail: email.slice(0, 120),
+    };
+
+    const next = sanitizeSavedAirlinesList([
+      mergedEntry,
+      ...existing.filter((item) => item.companyId !== companyId),
+    ]);
+
+    tx.set(savedAirlinesDocRef!, {
+      airlines: next,
+      updatedAt: nowIso,
+      updatedBy: user.uid,
+      updatedByEmail: email,
+    });
+
+    return next;
+  });
+}
+
+export async function removeSavedAirline(
+  companyId: string,
+  user: User | null,
+): Promise<SavedAirlineEntry[]> {
+  if (!dbInstance || !savedAirlinesDocRef) {
+    throw new Error('Firebase is not configured.');
+  }
+  if (!user) {
+    throw new Error('Please sign in with your admin account first.');
+  }
+
+  const targetId = companyId.trim();
+  const nowIso = new Date().toISOString();
+  const email = user.email || user.uid;
+
+  return runTransaction(dbInstance, async (tx) => {
+    const snap = await tx.get(savedAirlinesDocRef!);
+    const existing = snap.exists()
+      ? sanitizeSavedAirlinesList((snap.data() as Record<string, unknown>).airlines)
+      : [];
+    const next = existing.filter((item) => item.companyId !== targetId);
+
+    tx.set(savedAirlinesDocRef!, {
+      airlines: next,
+      updatedAt: nowIso,
+      updatedBy: user.uid,
+      updatedByEmail: email,
+    });
+
+    return next;
+  });
+}
+
 

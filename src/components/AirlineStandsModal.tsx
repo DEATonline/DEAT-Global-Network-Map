@@ -5,13 +5,13 @@ import {
   Clock,
   RefreshCw,
   Search,
-  Trash2,
   X,
 } from 'lucide-react';
 import {
   Airport,
   AirportStandsSummary,
   DeatStand,
+  SavedAirlineEntry,
   StandSize,
 } from '../types/network';
 import { formatCityName } from '../utils/networkUtils';
@@ -22,21 +22,18 @@ import {
   parseStandExpiryMs,
 } from '../services/deatLoaderService';
 import {
+  ExternalAirportInfo,
+  formatExternalAirportLabel,
+  formatExternalAirportTooltip,
+  getCachedAirportInfos,
+  resolveExternalAirportInfos,
+} from '../services/airportDirectoryService';
+import {
   formatStandExpiryDisplay,
   formatStandExpiryValue,
   sortStandsBySizeAndExpiry,
   STAND_SIZE_META,
 } from '../utils/standUtils';
-
-const RECENT_COMPANIES_KEY = 'deat_admin_recent_stand_companies_v1';
-const MAX_RECENT_COMPANIES = 8;
-
-interface RecentCompanyEntry {
-  companyId: string;
-  companyName?: string;
-  companyIcao?: string;
-  lastFetchedAt: number;
-}
 
 interface LoadedAirlineStands {
   companyId?: string;
@@ -52,43 +49,24 @@ type StandSortKey = 'name' | 'icao' | 'size' | 'status' | 'ownership' | 'expires
 
 interface AirlineStandsModalProps {
   open: boolean;
+  firebaseReady: boolean;
   airports: Airport[];
+  savedAirlines: SavedAirlineEntry[];
+  savedAirlinesPermissionError: boolean;
+  onSaveAirline: (entry: Omit<SavedAirlineEntry, 'addedByEmail'>) => Promise<void>;
+  onRemoveSavedAirline: (companyId: string) => Promise<void>;
   onClose: () => void;
   onNotify: (tone: 'info' | 'success' | 'warning' | 'error', text: string) => void;
 }
 
-function loadRecentCompanies(): RecentCompanyEntry[] {
-  try {
-    const raw = localStorage.getItem(RECENT_COMPANIES_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter((item): item is RecentCompanyEntry => {
-        return (
-          item &&
-          typeof item === 'object' &&
-          typeof item.companyId === 'string' &&
-          item.companyId.trim().length > 0
-        );
-      })
-      .slice(0, MAX_RECENT_COMPANIES);
-  } catch {
-    return [];
-  }
-}
-
-function saveRecentCompanies(entries: RecentCompanyEntry[]): void {
-  try {
-    localStorage.setItem(RECENT_COMPANIES_KEY, JSON.stringify(entries.slice(0, MAX_RECENT_COMPANIES)));
-  } catch {
-    // Ignore storage errors
-  }
-}
-
 export function AirlineStandsModal({
   open,
+  firebaseReady,
   airports,
+  savedAirlines,
+  savedAirlinesPermissionError,
+  onSaveAirline,
+  onRemoveSavedAirline,
   onClose,
   onNotify,
 }: AirlineStandsModalProps) {
@@ -97,9 +75,8 @@ export function AirlineStandsModal({
   const [loaderError, setLoaderError] = useState<string | null>(null);
   const [loaderSupported, setLoaderSupported] = useState<boolean | null>(null);
   const [loaded, setLoaded] = useState<LoadedAirlineStands | null>(null);
-  const [recentCompanies, setRecentCompanies] = useState<RecentCompanyEntry[]>(() =>
-    loadRecentCompanies(),
-  );
+  const [externalAirports, setExternalAirports] = useState<Record<string, ExternalAirportInfo>>({});
+  const [resolvingAirports, setResolvingAirports] = useState(false);
 
   // View & filter controls
   const [viewMode, setViewMode] = useState<'airports' | 'stands'>('airports');
@@ -113,7 +90,7 @@ export function AirlineStandsModal({
   // Floating expiry hover window for By Airport view
   const [standsPopover, setStandsPopover] = useState<{
     icao: string;
-    city: string;
+    label: string;
     highlightSize: StandSize | null;
     anchorRect: { top: number; bottom: number; left: number; right: number };
   } | null>(null);
@@ -125,7 +102,73 @@ export function AirlineStandsModal({
     [airports],
   );
 
-  const runFetch = async (opts: { companyId?: string; force?: boolean; silentIfMissing?: boolean }) => {
+  // Lazily resolve airport names for any ICAOs not present in the DEAT network database
+  useEffect(() => {
+    if (!loaded) return;
+    const unknownIcaos = Object.keys(loaded.byAirport).filter(
+      (icao) => !airportByIcao.has(icao.toUpperCase()),
+    );
+    if (unknownIcaos.length === 0) return;
+
+    const cached = getCachedAirportInfos(unknownIcaos);
+    if (Object.keys(cached).length > 0) {
+      setExternalAirports((prev) => ({ ...prev, ...cached }));
+    }
+
+    const stillMissing = unknownIcaos.filter((icao) => !cached[icao.toUpperCase()]);
+    if (stillMissing.length === 0) return;
+
+    let cancelled = false;
+    setResolvingAirports(true);
+    resolveExternalAirportInfos(stillMissing)
+      .then((resolved) => {
+        if (cancelled || Object.keys(resolved).length === 0) return;
+        setExternalAirports((prev) => ({ ...prev, ...resolved }));
+      })
+      .finally(() => {
+        if (!cancelled) setResolvingAirports(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loaded, airportByIcao]);
+
+  const getAirportDisplay = (icao: string): {
+    label: string;
+    tooltip: string;
+    inNetwork: boolean;
+  } => {
+    const upper = icao.toUpperCase();
+    const netAp = airportByIcao.get(upper);
+    if (netAp) {
+      const city = formatCityName(netAp.city);
+      return {
+        label: city,
+        tooltip: `${city} (${upper}) · In DEAT network`,
+        inNetwork: true,
+      };
+    }
+    const ext = externalAirports[upper];
+    if (ext) {
+      return {
+        label: formatExternalAirportLabel(ext),
+        tooltip: formatExternalAirportTooltip(ext),
+        inNetwork: false,
+      };
+    }
+    return {
+      label: '',
+      tooltip: resolvingAirports ? 'Looking up airport name...' : upper,
+      inNetwork: false,
+    };
+  };
+
+  const runFetch = async (opts: {
+    companyId?: string;
+    force?: boolean;
+    silentIfMissing?: boolean;
+  }) => {
     const seq = ++activeRequestSeqRef.current;
     const requestedId = opts.companyId?.trim() || undefined;
     setLoading(true);
@@ -185,19 +228,11 @@ export function AirlineStandsModal({
       setLoaded(nextLoaded);
 
       if (nextLoaded.companyId) {
-        setRecentCompanies((prev) => {
-          const filtered = prev.filter((item) => item.companyId !== nextLoaded.companyId);
-          const updated: RecentCompanyEntry[] = [
-            {
-              companyId: nextLoaded.companyId!,
-              companyName: nextLoaded.companyName,
-              companyIcao: nextLoaded.companyIcao,
-              lastFetchedAt: nextLoaded.fetchedAt,
-            },
-            ...filtered,
-          ].slice(0, MAX_RECENT_COMPANIES);
-          saveRecentCompanies(updated);
-          return updated;
+        await onSaveAirline({
+          companyId: nextLoaded.companyId,
+          companyName: nextLoaded.companyName,
+          companyIcao: nextLoaded.companyIcao,
+          lastFetchedAt: nextLoaded.fetchedAt,
         });
       }
     } catch {
@@ -290,11 +325,14 @@ export function AirlineStandsModal({
     const q = searchQuery.trim().toLowerCase();
     const list = Object.values(loaded.byAirport)
       .map((summary) => {
-        const netAp = airportByIcao.get(summary.icao.toUpperCase());
+        const display = getAirportDisplay(summary.icao);
+        const ext = externalAirports[summary.icao.toUpperCase()];
         return {
           ...summary,
-          city: netAp ? formatCityName(netAp.city) : '',
-          inNetwork: Boolean(netAp),
+          displayLabel: display.label,
+          displayTooltip: display.tooltip,
+          inNetwork: display.inNetwork,
+          country: ext?.country ?? '',
         };
       })
       .filter((row) => {
@@ -302,7 +340,8 @@ export function AirlineStandsModal({
         if (!q) return true;
         return (
           row.icao.toLowerCase().includes(q) ||
-          row.city.toLowerCase().includes(q) ||
+          row.displayLabel.toLowerCase().includes(q) ||
+          row.displayTooltip.toLowerCase().includes(q) ||
           row.stands.some((s) => s.name.toLowerCase().includes(q))
         );
       });
@@ -311,8 +350,8 @@ export function AirlineStandsModal({
     list.sort((a, b) => {
       if (airportSortKey === 'icao') return a.icao.localeCompare(b.icao) * dir;
       if (airportSortKey === 'city') {
-        const ac = a.city || 'zzz';
-        const bc = b.city || 'zzz';
+        const ac = a.displayLabel || 'zzz';
+        const bc = b.displayLabel || 'zzz';
         return ac.localeCompare(bc) * dir || a.icao.localeCompare(b.icao);
       }
       if (airportSortKey === 'small') {
@@ -334,27 +373,30 @@ export function AirlineStandsModal({
     });
 
     return list;
-  }, [loaded, airportByIcao, searchQuery, sizeFilter, airportSortKey, airportSortDir]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, airportByIcao, externalAirports, searchQuery, sizeFilter, airportSortKey, airportSortDir]);
 
   const standRows = useMemo(() => {
     if (!loaded) return [];
     const q = searchQuery.trim().toLowerCase();
     const list = loaded.stands
       .map((stand) => {
-        const netAp = airportByIcao.get(stand.locationIcao.toUpperCase());
+        const display = getAirportDisplay(stand.locationIcao);
         return {
           stand,
-          city: netAp ? formatCityName(netAp.city) : '',
-          inNetwork: Boolean(netAp),
+          displayLabel: display.label,
+          displayTooltip: display.tooltip,
+          inNetwork: display.inNetwork,
         };
       })
-      .filter(({ stand, city }) => {
+      .filter(({ stand, displayLabel, displayTooltip }) => {
         if (sizeFilter !== 'ALL' && stand.size !== sizeFilter) return false;
         if (!q) return true;
         return (
           stand.name.toLowerCase().includes(q) ||
           stand.locationIcao.toLowerCase().includes(q) ||
-          city.toLowerCase().includes(q) ||
+          displayLabel.toLowerCase().includes(q) ||
+          displayTooltip.toLowerCase().includes(q) ||
           stand.status.toLowerCase().includes(q)
         );
       });
@@ -392,7 +434,8 @@ export function AirlineStandsModal({
     });
 
     return list;
-  }, [loaded, airportByIcao, searchQuery, sizeFilter, standSortKey, standSortDir]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loaded, airportByIcao, externalAirports, searchQuery, sizeFilter, standSortKey, standSortDir]);
 
   if (!open) return null;
 
@@ -413,7 +456,7 @@ export function AirlineStandsModal({
 
   const openPopover = (
     icao: string,
-    city: string,
+    label: string,
     highlightSize: StandSize | null,
     el: HTMLElement,
   ) => {
@@ -421,7 +464,7 @@ export function AirlineStandsModal({
     const rect = el.getBoundingClientRect();
     setStandsPopover({
       icao,
-      city,
+      label,
       highlightSize,
       anchorRect: {
         top: rect.top,
@@ -455,14 +498,6 @@ export function AirlineStandsModal({
     runFetch({ companyId: companyIdInput.trim() || undefined, force: false });
   };
 
-  const handleRemoveRecent = (id: string) => {
-    setRecentCompanies((prev) => {
-      const next = prev.filter((item) => item.companyId !== id);
-      saveRecentCompanies(next);
-      return next;
-    });
-  };
-
   const fetchedTimeLabel = loaded
     ? new Date(loaded.fetchedAt).toLocaleTimeString([], {
         hour: '2-digit',
@@ -481,7 +516,7 @@ export function AirlineStandsModal({
         aria-modal="true"
         aria-labelledby="airline-stands-modal-title"
         onClick={(e) => e.stopPropagation()}
-        className="modal-card-in flex h-[92vh] max-h-[860px] w-full max-w-[1120px] flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-2xl"
+        className="modal-card-in flex h-[92vh] max-h-[860px] w-full max-w-[1140px] flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-2xl"
       >
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--surface-alt)] px-4 sm:px-5 py-3">
@@ -497,7 +532,7 @@ export function AirlineStandsModal({
                 Airline Stands
               </h2>
               <p className="font-mono text-[10.5px] text-[var(--ink-muted)] truncate">
-                Admin DEAT Loader · Lookup DEAT or any airline company ID (60s per-company cache)
+                Admin DEAT Loader · Searched airlines are saved for all admins (60s per-company cache)
               </p>
             </div>
           </div>
@@ -512,6 +547,18 @@ export function AirlineStandsModal({
             <span className="hidden sm:inline">Close</span>
           </button>
         </div>
+
+        {/* Firestore Rules Permission Banner */}
+        {savedAirlinesPermissionError && (
+          <div className="flex items-center gap-2 border-b border-amber-500/50 bg-amber-500/10 px-4 sm:px-5 py-2 text-xs text-amber-900 dark:text-amber-200 shrink-0">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              Firestore Rules need access for{' '}
+              <code className="font-mono">savedAirlines/default</code> to share searched airlines
+              across all admins. Falling back to local browser storage for now.
+            </span>
+          </div>
+        )}
 
         {/* Lookup Bar */}
         <div className="border-b border-[var(--border)] bg-[var(--surface)] px-4 sm:px-5 py-3 space-y-2.5 shrink-0">
@@ -576,13 +623,13 @@ export function AirlineStandsModal({
             )}
           </form>
 
-          {/* Recent Company Lookups */}
-          {recentCompanies.length > 0 && (
+          {/* Shared Saved Airlines */}
+          {savedAirlines.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="font-mono text-[10px] font-semibold uppercase text-[var(--ink-muted)] mr-0.5">
-                Recent:
+                Saved ({savedAirlines.length}):
               </span>
-              {recentCompanies.map((entry) => {
+              {savedAirlines.map((entry) => {
                 const isActive = loaded?.companyId === entry.companyId;
                 const label = entry.companyIcao
                   ? `${entry.companyIcao}${entry.companyName ? ` · ${entry.companyName}` : ''}`
@@ -603,15 +650,16 @@ export function AirlineStandsModal({
                         setCompanyIdInput(entry.companyId);
                         runFetch({ companyId: entry.companyId, force: false });
                       }}
-                      title={`Company ID: ${entry.companyId}`}
-                      className="px-2 py-0.5 hover:text-[var(--ink)] disabled:opacity-50 truncate max-w-[180px]"
+                      title={`Company ID: ${entry.companyId}${entry.addedByEmail ? ` · Added by ${entry.addedByEmail}` : ''}`}
+                      className="px-2 py-0.5 hover:text-[var(--ink)] disabled:opacity-50 truncate max-w-[200px]"
                     >
                       {label}
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleRemoveRecent(entry.companyId)}
-                      aria-label={`Remove ${label} from recent lookups`}
+                      onClick={() => onRemoveSavedAirline(entry.companyId)}
+                      aria-label={`Remove ${label} from saved airlines`}
+                      title="Remove from shared saved airlines"
                       className="pr-1.5 pl-0.5 py-0.5 text-[var(--ink-muted)] hover:text-[var(--err)]"
                     >
                       <X className="h-2.5 w-2.5" aria-hidden="true" />
@@ -669,12 +717,15 @@ export function AirlineStandsModal({
               </div>
             </div>
 
-            {fetchedTimeLabel && (
-              <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--ink-muted)] tabular-nums">
-                <Clock className="h-3 w-3" aria-hidden="true" />
-                <span>Updated {fetchedTimeLabel}</span>
-              </span>
-            )}
+            <div className="flex items-center gap-3 font-mono text-[10px] text-[var(--ink-muted)] tabular-nums">
+              {resolvingAirports && <span>Resolving airport names…</span>}
+              {fetchedTimeLabel && (
+                <span className="inline-flex items-center gap-1">
+                  <Clock className="h-3 w-3" aria-hidden="true" />
+                  <span>Updated {fetchedTimeLabel}</span>
+                </span>
+              )}
+            </div>
           </div>
         )}
 
@@ -688,7 +739,7 @@ export function AirlineStandsModal({
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Filter by ICAO, city, or stand name..."
+                  placeholder="Filter by ICAO, airport name, city, or stand..."
                   className="h-8 w-full rounded border border-[var(--border)] bg-[var(--surface-alt)] pl-8 pr-7 text-xs text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-[#EE1C25] focus:bg-[var(--surface)]"
                 />
                 {searchQuery && (
@@ -799,7 +850,7 @@ export function AirlineStandsModal({
             </div>
           ) : viewMode === 'airports' ? (
             <div className="overflow-x-auto rounded border border-[var(--border)]">
-              <table className="w-full min-w-[680px] border-collapse text-xs">
+              <table className="w-full min-w-[700px] border-collapse text-xs">
                 <thead className="sticky top-0 z-10 bg-[var(--surface-alt)]">
                   <tr className="border-b border-[var(--border)] font-mono text-[10px] font-bold uppercase tracking-wide text-[var(--ink-muted)]">
                     {(
@@ -862,8 +913,24 @@ export function AirlineStandsModal({
                           <td className="px-3 py-2 font-mono text-[11px] font-bold text-[var(--ink)] tabular-nums">
                             {row.icao}
                           </td>
-                          <td className="px-3 py-2 text-[var(--ink-secondary)] truncate max-w-[260px]">
-                            {row.city || '—'}
+                          <td
+                            className="px-3 py-2 text-[var(--ink-secondary)] truncate max-w-[300px]"
+                            title={row.displayTooltip}
+                          >
+                            {row.displayLabel ? (
+                              <span>
+                                {row.displayLabel}
+                                {!row.inNetwork && row.country && (
+                                  <span className="ml-1.5 font-mono text-[9.5px] text-[var(--ink-muted)]">
+                                    {row.country}
+                                  </span>
+                                )}
+                              </span>
+                            ) : (
+                              <span className="text-[var(--ink-muted)]">
+                                {resolvingAirports ? '…' : '—'}
+                              </span>
+                            )}
                           </td>
                           {(['SMALL', 'MEDIUM', 'LARGE'] as StandSize[]).map((sz) => {
                             const count = row.counts[sz];
@@ -875,7 +942,7 @@ export function AirlineStandsModal({
                               >
                                 <span
                                   onMouseEnter={(e) =>
-                                    openPopover(row.icao, row.city, sz, e.currentTarget)
+                                    openPopover(row.icao, row.displayLabel, sz, e.currentTarget)
                                   }
                                   onMouseLeave={scheduleClosePopover}
                                   className={`inline-block min-w-[22px] rounded px-1 py-0.5 text-center cursor-default ${
@@ -892,7 +959,7 @@ export function AirlineStandsModal({
                           <td className="px-3 py-2 text-right font-mono text-[11.5px] font-bold tabular-nums text-[var(--ink)]">
                             <span
                               onMouseEnter={(e) =>
-                                openPopover(row.icao, row.city, null, e.currentTarget)
+                                openPopover(row.icao, row.displayLabel, null, e.currentTarget)
                               }
                               onMouseLeave={scheduleClosePopover}
                               className="inline-block rounded px-1 py-0.5 hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-default"
@@ -900,7 +967,9 @@ export function AirlineStandsModal({
                               {row.counts.total}
                             </span>
                           </td>
-                          <td className={`px-3 py-2 font-mono text-[10.5px] tabular-nums whitespace-nowrap ${expiryClass}`}>
+                          <td
+                            className={`px-3 py-2 font-mono text-[10.5px] tabular-nums whitespace-nowrap ${expiryClass}`}
+                          >
                             {nextExpiry.text}
                           </td>
                           <td className="px-3 py-2 whitespace-nowrap font-mono text-[10px] font-semibold">
@@ -919,16 +988,16 @@ export function AirlineStandsModal({
             </div>
           ) : (
             <div className="overflow-x-auto rounded border border-[var(--border)]">
-              <table className="w-full min-w-[700px] border-collapse text-xs">
+              <table className="w-full min-w-[720px] border-collapse text-xs">
                 <thead className="sticky top-0 z-10 bg-[var(--surface-alt)]">
                   <tr className="border-b border-[var(--border)] font-mono text-[10px] font-bold uppercase tracking-wide text-[var(--ink-muted)]">
                     {(
                       [
                         ['name', 'Stand', 'text-left'],
-                        ['icao', 'Airport', 'text-left w-[190px]'],
-                        ['size', 'Size', 'text-left w-[96px]'],
-                        ['status', 'Status', 'text-left w-[110px]'],
-                        ['ownership', 'Type', 'text-left w-[96px]'],
+                        ['icao', 'Airport', 'text-left w-[240px]'],
+                        ['size', 'Size', 'text-left w-[92px]'],
+                        ['status', 'Status', 'text-left w-[108px]'],
+                        ['ownership', 'Type', 'text-left w-[92px]'],
                         ['expiresAt', 'Expires At', 'text-left w-[190px]'],
                       ] as Array<[StandSortKey, string, string]>
                     ).map(([key, label, cls]) => (
@@ -962,7 +1031,7 @@ export function AirlineStandsModal({
                       </td>
                     </tr>
                   ) : (
-                    standRows.map(({ stand, city }) => {
+                    standRows.map(({ stand, displayLabel, displayTooltip }) => {
                       const meta = STAND_SIZE_META[stand.size];
                       const expiry = formatStandExpiryDisplay(stand);
                       const expiryClass =
@@ -986,13 +1055,16 @@ export function AirlineStandsModal({
                           <td className="px-3 py-2 font-medium text-[var(--ink)] truncate max-w-[260px]">
                             {stand.name}
                           </td>
-                          <td className="px-3 py-2 whitespace-nowrap">
+                          <td
+                            className="px-3 py-2 whitespace-nowrap truncate max-w-[260px]"
+                            title={displayTooltip}
+                          >
                             <span className="font-mono text-[11px] font-bold text-[var(--ink)] tabular-nums">
                               {stand.locationIcao}
                             </span>
-                            {city && (
+                            {displayLabel && (
                               <span className="ml-1.5 text-[11px] text-[var(--ink-muted)]">
-                                {city}
+                                {displayLabel}
                               </span>
                             )}
                           </td>
@@ -1026,22 +1098,14 @@ export function AirlineStandsModal({
 
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--surface-alt)] px-4 sm:px-5 py-2.5 text-xs shrink-0">
-          <div className="flex items-center gap-3 font-mono text-[10.5px] text-[var(--ink-muted)]">
+          <div className="flex flex-wrap items-center gap-3 font-mono text-[10.5px] text-[var(--ink-muted)]">
             <span className={STAND_SIZE_META.SMALL.countClass}>● Small</span>
             <span className={STAND_SIZE_META.MEDIUM.countClass}>● Medium</span>
             <span className={STAND_SIZE_META.LARGE.countClass}>● Large</span>
-            {recentCompanies.length > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setRecentCompanies([]);
-                  saveRecentCompanies([]);
-                }}
-                className="inline-flex items-center gap-1 border-l border-[var(--border)] pl-3 text-[var(--ink-muted)] hover:text-[var(--err)]"
-              >
-                <Trash2 className="h-3 w-3" aria-hidden="true" />
-                <span>Clear recent</span>
-              </button>
+            {!firebaseReady && (
+              <span className="border-l border-[var(--border)] pl-3">
+                Local preview · saved airlines sync across admins with Firebase
+              </span>
             )}
           </div>
           <button
@@ -1094,9 +1158,9 @@ export function AirlineStandsModal({
                 <span className="font-mono text-[11px] font-bold text-[var(--ink)]">
                   {standsPopover.icao}
                 </span>
-                {standsPopover.city && (
+                {standsPopover.label && (
                   <span className="ml-1.5 text-[11px] text-[var(--ink-secondary)]">
-                    {standsPopover.city}
+                    {standsPopover.label}
                   </span>
                 )}
               </div>
