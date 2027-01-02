@@ -303,6 +303,7 @@ export default function App() {
     }
   });
   const [savedAirlinesPermissionError, setSavedAirlinesPermissionError] = useState(false);
+  const [savedAirlinesRetryTick, setSavedAirlinesRetryTick] = useState(0);
   const [fleetDraft, setFleetDraft] = useState<FleetData>({ aircrafts: [] });
   const [fleetDraftFetchedAt, setFleetDraftFetchedAt] = useState<number | null>(null);
   const [fleetUndoStack, setFleetUndoStack] = useState<FleetData[]>([]);
@@ -709,6 +710,22 @@ export default function App() {
       },
     );
 
+    return () => {
+      unsubStaging();
+      unsubLock();
+      unsubBackup();
+      unsubSlots();
+      unsubFleet();
+    };
+  }, [firebaseReady, currentUser]);
+
+  // Separate listener so retrying after a Firestore Rules update doesn't reset other subscriptions.
+  useEffect(() => {
+    if (!firebaseReady || !currentUser) {
+      setSavedAirlinesPermissionError(false);
+      return;
+    }
+
     const unsubSavedAirlines = subscribeSavedAirlines(
       (items) => {
         setSavedAirlinesPermissionError(false);
@@ -727,14 +744,18 @@ export default function App() {
     );
 
     return () => {
-      unsubStaging();
-      unsubLock();
-      unsubBackup();
-      unsubSlots();
-      unsubFleet();
       unsubSavedAirlines();
     };
-  }, [firebaseReady, currentUser]);
+  }, [firebaseReady, currentUser, savedAirlinesRetryTick]);
+
+  // Automatically re-check savedAirlines access when reopening the modal after a permission error.
+  useEffect(() => {
+    if (standsModalOpen && savedAirlinesPermissionError && firebaseReady && currentUser) {
+      setSavedAirlinesRetryTick((prev) => prev + 1);
+    }
+    // Only trigger when opening the modal.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [standsModalOpen]);
 
   // Soft edit lock expiration clock (updates every 15s while in Staging)
   useEffect(() => {
@@ -2627,6 +2648,7 @@ export default function App() {
         setSavedAirlines(updated);
         persistLocalSavedAirlines(updated);
       } catch (err: unknown) {
+        console.error('Firestore savedAirlines write error:', err);
         const code =
           typeof err === 'object' && err && 'code' in err
             ? String((err as { code: unknown }).code).toUpperCase()
@@ -2654,6 +2676,7 @@ export default function App() {
         setSavedAirlines(updated);
         persistLocalSavedAirlines(updated);
       } catch (err: unknown) {
+        console.error('Firestore savedAirlines remove error:', err);
         const code =
           typeof err === 'object' && err && 'code' in err
             ? String((err as { code: unknown }).code).toUpperCase()
@@ -3727,6 +3750,7 @@ export default function App() {
           airports={workspaceBaselineData.airports}
           savedAirlines={savedAirlines}
           savedAirlinesPermissionError={savedAirlinesPermissionError}
+          onRetrySavedAirlinesSync={() => setSavedAirlinesRetryTick((prev) => prev + 1)}
           onSaveAirline={handleSaveAirline}
           onRemoveSavedAirline={handleRemoveSavedAirline}
           onClose={() => setStandsModalOpen(false)}

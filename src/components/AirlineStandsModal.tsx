@@ -53,6 +53,7 @@ interface AirlineStandsModalProps {
   airports: Airport[];
   savedAirlines: SavedAirlineEntry[];
   savedAirlinesPermissionError: boolean;
+  onRetrySavedAirlinesSync?: () => void;
   onSaveAirline: (entry: Omit<SavedAirlineEntry, 'addedByEmail'>) => Promise<void>;
   onRemoveSavedAirline: (companyId: string) => Promise<void>;
   onClose: () => void;
@@ -65,6 +66,7 @@ export function AirlineStandsModal({
   airports,
   savedAirlines,
   savedAirlinesPermissionError,
+  onRetrySavedAirlinesSync,
   onSaveAirline,
   onRemoveSavedAirline,
   onClose,
@@ -550,13 +552,25 @@ export function AirlineStandsModal({
 
         {/* Firestore Rules Permission Banner */}
         {savedAirlinesPermissionError && (
-          <div className="flex items-center gap-2 border-b border-amber-500/50 bg-amber-500/10 px-4 sm:px-5 py-2 text-xs text-amber-900 dark:text-amber-200 shrink-0">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span>
-              Firestore Rules need access for{' '}
-              <code className="font-mono">savedAirlines/default</code> to share searched airlines
-              across all admins. Falling back to local browser storage for now.
-            </span>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/50 bg-amber-500/10 px-4 sm:px-5 py-2 text-xs text-amber-900 dark:text-amber-200 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                Firestore Rules need access for{' '}
+                <code className="font-mono">savedAirlines/default</code> to share searched airlines
+                across all admins. Falling back to local browser storage for now.
+              </span>
+            </div>
+            {onRetrySavedAirlinesSync && (
+              <button
+                type="button"
+                onClick={onRetrySavedAirlinesSync}
+                className="inline-flex h-6 shrink-0 items-center gap-1 rounded border border-amber-600/40 bg-amber-500/15 px-2 font-mono text-[10.5px] font-semibold hover:bg-amber-500/25"
+              >
+                <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                <span>Retry</span>
+              </button>
+            )}
           </div>
         )}
 
