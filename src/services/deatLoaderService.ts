@@ -33,6 +33,9 @@ export interface DeatLoaderStandsResult {
   inDeatAirline: boolean;
   edition?: string;
   fetchedAt: number | null;
+  companyId?: string;
+  companyName?: string;
+  companyIcao?: string;
   stands: DeatStand[];
   byAirport: Record<string, AirportStandsSummary>;
   error: string | null;
@@ -145,6 +148,24 @@ function normalizeExpiresAt(raw: unknown): string | number | null {
   return null;
 }
 
+function normalizeCompanyId(raw: unknown): string | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  if (typeof raw === 'string' && raw.trim()) return raw.trim().slice(0, 80);
+  return undefined;
+}
+
+function normalizeCompanyText(raw: unknown, maxLen: number): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().slice(0, maxLen);
+  return clean || undefined;
+}
+
+function normalizeCompanyIcao(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const clean = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+  return clean || undefined;
+}
+
 function sanitizeStand(raw: unknown, fallbackIcao = '', fallbackIdx = 0): DeatStand | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
@@ -173,6 +194,9 @@ function sanitizeStand(raw: unknown, fallbackIcao = '', fallbackIdx = 0): DeatSt
       : '';
 
   const expiresAt = normalizeExpiresAt(obj.expiresAt);
+  const companyId = normalizeCompanyId(obj.companyId);
+  const companyName = normalizeCompanyText(obj.companyName, 80);
+  const companyIcao = normalizeCompanyIcao(obj.companyIcao);
 
   return {
     id,
@@ -183,6 +207,9 @@ function sanitizeStand(raw: unknown, fallbackIcao = '', fallbackIdx = 0): DeatSt
     isOwner: Boolean(obj.isOwner),
     isRented: Boolean(obj.isRented),
     expiresAt,
+    ...(companyId ? { companyId } : {}),
+    ...(companyName ? { companyName } : {}),
+    ...(companyIcao ? { companyIcao } : {}),
     ...(obj.capacities !== undefined ? { capacities: obj.capacities } : {}),
     ...(obj.coordinates !== undefined ? { coordinates: obj.coordinates } : {}),
   };
@@ -461,12 +488,17 @@ export function fetchDeatFleetFromLoader({
 
 export async function fetchDeatStandsFromLoader({
   force = false,
+  companyId,
   timeoutMs = 4500,
 }: {
   force?: boolean;
+  companyId?: string;
   timeoutMs?: number;
 } = {}): Promise<DeatLoaderStandsResult> {
   ensurePassiveMetaListener();
+
+  const normalizedCompanyId =
+    typeof companyId === 'string' && companyId.trim() ? companyId.trim() : undefined;
 
   if (typeof window === 'undefined') {
     return {
@@ -475,6 +507,7 @@ export async function fetchDeatStandsFromLoader({
       connected: false,
       inDeatAirline: false,
       fetchedAt: null,
+      companyId: normalizedCompanyId,
       stands: [],
       byAirport: {},
       error: 'Browser window unavailable.',
@@ -488,6 +521,7 @@ export async function fetchDeatStandsFromLoader({
       connected: false,
       inDeatAirline: false,
       fetchedAt: null,
+      companyId: normalizedCompanyId,
       stands: [],
       byAirport: {},
       wrongOrigin: true,
@@ -510,6 +544,7 @@ export async function fetchDeatStandsFromLoader({
         inDeatAirline: false,
         edition,
         fetchedAt: null,
+        companyId: normalizedCompanyId,
         stands: [],
         byAirport: {},
         error: null,
@@ -528,6 +563,7 @@ export async function fetchDeatStandsFromLoader({
         inDeatAirline: false,
         edition,
         fetchedAt: null,
+        companyId: normalizedCompanyId,
         stands: [],
         byAirport: {},
         error: 'DEAT Loader timed out while fetching stands.',
@@ -555,6 +591,12 @@ export async function fetchDeatStandsFromLoader({
       const connected = msg.connected !== undefined ? Boolean(msg.connected) : !errMsg;
       const inDeatAirline =
         msg.inDeatAirline !== undefined ? Boolean(msg.inDeatAirline) : connected;
+      const resCompanyId =
+        normalizeCompanyId(msg.companyId) ?? stands[0]?.companyId ?? normalizedCompanyId;
+      const resCompanyName =
+        normalizeCompanyText(msg.companyName, 80) ?? stands[0]?.companyName;
+      const resCompanyIcao =
+        normalizeCompanyIcao(msg.companyIcao) ?? stands[0]?.companyIcao;
 
       resolve({
         installed: true,
@@ -563,6 +605,9 @@ export async function fetchDeatStandsFromLoader({
         inDeatAirline,
         edition: readDatasetEdition() ?? cachedEdition ?? edition,
         fetchedAt: typeof msg.fetchedAt === 'number' ? msg.fetchedAt : Date.now(),
+        ...(resCompanyId ? { companyId: resCompanyId } : {}),
+        ...(resCompanyName ? { companyName: resCompanyName } : {}),
+        ...(resCompanyIcao ? { companyIcao: resCompanyIcao } : {}),
         stands,
         byAirport,
         error: errMsg,
@@ -570,10 +615,16 @@ export async function fetchDeatStandsFromLoader({
     }
 
     window.addEventListener('message', onMessage);
-    window.postMessage(
-      { source: 'deat-map-app', type: 'DEAT_MAP_GET_STANDS', requestId, force },
-      DEAT_MAP_ORIGIN,
-    );
+    const payload: Record<string, unknown> = {
+      source: 'deat-map-app',
+      type: 'DEAT_MAP_GET_STANDS',
+      requestId,
+      force,
+    };
+    if (normalizedCompanyId) {
+      payload.companyId = normalizedCompanyId;
+    }
+    window.postMessage(payload, DEAT_MAP_ORIGIN);
   });
 }
 

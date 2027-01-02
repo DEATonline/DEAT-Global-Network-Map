@@ -203,6 +203,9 @@ export interface DeatStand {
   isOwner: boolean;
   isRented: boolean;
   expiresAt: string | number | null;
+  companyId?: string;
+  companyName?: string;
+  companyIcao?: string;
   capacities?: unknown;
   coordinates?: unknown;
 }

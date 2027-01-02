@@ -119,6 +119,7 @@ import { DiscordWelcomeModal } from './components/DiscordWelcomeModal';
 import { DeatLoaderInstallModal } from './components/DeatLoaderInstallModal';
 import { NetworkEditorModal } from './components/NetworkEditorModal';
 import { AircraftEditorModal } from './components/AircraftEditorModal';
+import { AirlineStandsModal } from './components/AirlineStandsModal';
 import { ToastContainer } from './components/ToastContainer';
 
 const PREVIEW_STORAGE_KEY = 'deat_preview_network_v1';
@@ -285,6 +286,7 @@ export default function App() {
   // Admin-only Aircraft Fleet Editor state (stored in fleetState/default)
   const [fleetDoc, setFleetDoc] = useState<FleetDocument | null>(null);
   const [fleetEditorOpen, setFleetEditorOpen] = useState(false);
+  const [standsModalOpen, setStandsModalOpen] = useState(false);
   const [fleetDraft, setFleetDraft] = useState<FleetData>({ aircrafts: [] });
   const [fleetDraftFetchedAt, setFleetDraftFetchedAt] = useState<number | null>(null);
   const [fleetUndoStack, setFleetUndoStack] = useState<FleetData[]>([]);
@@ -962,6 +964,7 @@ export default function App() {
         if (
           editorOpen ||
           fleetEditorOpen ||
+          standsModalOpen ||
           authOpen ||
           publishSandboxOpen ||
           stagingManagerOpen ||
@@ -998,6 +1001,7 @@ export default function App() {
         sandboxMode &&
         !editorOpen &&
         !fleetEditorOpen &&
+        !standsModalOpen &&
         !authOpen &&
         !publishSandboxOpen &&
         !stagingManagerOpen &&
@@ -1040,6 +1044,7 @@ export default function App() {
   }, [
     editorOpen,
     fleetEditorOpen,
+    standsModalOpen,
     authOpen,
     publishSandboxOpen,
     stagingManagerOpen,
@@ -2543,6 +2548,14 @@ export default function App() {
     setFleetEditorOpen(true);
   };
 
+  const handleOpenAirlineStands = () => {
+    if (!isAdminUnlocked) {
+      setAuthOpen(true);
+      return;
+    }
+    setStandsModalOpen(true);
+  };
+
   const handleUpdateFleetDraft = useCallback(
     (updater: (prev: FleetData) => FleetData, fetchedAt?: number | null) => {
       setFleetDraft((prev) => {
@@ -2772,6 +2785,7 @@ export default function App() {
     setFleetUndoStack([]);
     setFleetRedoStack([]);
     setFleetEditorOpen(false);
+    setStandsModalOpen(false);
     setFleetRemoteConflict(false);
     setLatestRemoteFleet(null);
     setFleetPermissionError(false);
@@ -3050,6 +3064,7 @@ export default function App() {
         onToggleSandbox={handleToggleSandbox}
         onOpenNetworkEditor={handleOpenNetworkEditor}
         onOpenAircraftEditor={handleOpenAircraftEditor}
+        onOpenAirlineStands={handleOpenAirlineStands}
         onOpenAdminLogin={handleOpenAdminLogin}
         onSignOutAdmin={handleAdminSignOut}
         onBrandWidthChange={setBrandIslandWidth}
@@ -3587,6 +3602,16 @@ export default function App() {
           onPublish={handlePublishFleet}
           onSignOut={handleAdminSignOut}
           onClose={() => setFleetEditorOpen(false)}
+          onNotify={pushToast}
+        />
+      )}
+
+      {/* Admin-Only Airline Stands Lookup Modal (DEAT & Other Airlines via Admin DEAT Loader) */}
+      {isAdminUnlocked && (
+        <AirlineStandsModal
+          open={standsModalOpen}
+          airports={workspaceBaselineData.airports}
+          onClose={() => setStandsModalOpen(false)}
           onNotify={pushToast}
         />
       )}

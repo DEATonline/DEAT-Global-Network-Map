@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Building2,
   ChevronDown,
   Filter,
   GitBranch,
@@ -40,6 +41,7 @@ interface TopBarProps {
   onToggleSandbox: () => void;
   onOpenNetworkEditor: () => void;
   onOpenAircraftEditor: () => void;
+  onOpenAirlineStands: () => void;
   onOpenAdminLogin: () => void;
   onSignOutAdmin: () => void;
   onBrandWidthChange?: (width: number) => void;
@@ -71,6 +73,7 @@ export function TopBar({
   onToggleSandbox,
   onOpenNetworkEditor,
   onOpenAircraftEditor,
+  onOpenAirlineStands,
   onOpenAdminLogin,
   onSignOutAdmin,
   onBrandWidthChange,
@@ -560,6 +563,15 @@ export function TopBar({
                 <Plane className="h-3.5 w-3.5" />
                 <span className="hidden xl:inline">Aircraft Editor</span>
               </button>
+              <button
+                type="button"
+                onClick={onOpenAirlineStands}
+                title="Open Airline Stands lookup (Admin only)"
+                className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-black/[0.08] dark:border-white/[0.1] bg-black/[0.04] dark:bg-white/[0.07] px-2.5 font-mono text-[11px] font-semibold text-[var(--ink)] hover:bg-black/[0.07] dark:hover:bg-white/[0.11] transition-colors whitespace-nowrap shrink-0"
+              >
+                <Building2 className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">Airline Stands</span>
+              </button>
             </>
           )}
 
@@ -776,6 +788,17 @@ export function TopBar({
                     >
                       <Plane className="h-4 w-4" />
                       <span>Aircraft Editor</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenAirlineStands();
+                        setMobileDrawerOpen(false);
+                      }}
+                      className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-black/[0.08] dark:border-white/[0.1] bg-black/[0.04] dark:bg-white/[0.06] font-mono text-xs font-semibold text-[var(--ink)] hover:bg-black/[0.07] dark:hover:bg-white/[0.1] transition-colors"
+                    >
+                      <Building2 className="h-4 w-4" />
+                      <span>Airline Stands</span>
                     </button>
                     {firebaseReady && adminEmail && (
                       <button
