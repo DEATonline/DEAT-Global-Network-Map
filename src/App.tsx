@@ -94,9 +94,11 @@ import {
   upsertSavedAirline,
 } from './services/firebaseService';
 import {
+  connectPilopsViaLoader,
   fetchDeatFleetFromLoader,
   isOnDeatLoaderOrigin,
   onDeatLoaderStateChange,
+  pingDeatLoader,
 } from './services/deatLoaderService';
 import {
   IndexedRouteItem,
@@ -317,6 +319,9 @@ export default function App() {
   const [fleetLiveStates, setFleetLiveStates] = useState<FleetAircraftLiveState[]>([]);
   const [fleetLoaderAircrafts, setFleetLoaderAircrafts] = useState<FleetAircraft[]>([]);
   const [fleetLiveRefreshedAt, setFleetLiveRefreshedAt] = useState<number | null>(null);
+  const [loaderCanConnect, setLoaderCanConnect] = useState(false);
+  const [loaderConnected, setLoaderConnected] = useState(false);
+  const [loaderConnecting, setLoaderConnecting] = useState(false);
   const [brandIslandWidth, setBrandIslandWidth] = useState<number | null>(null);
   const lastAutoLiveFetchRef = useRef<number>(0);
 
@@ -386,6 +391,9 @@ export default function App() {
       try {
         const res = await fetchDeatFleetFromLoader({ force, timeoutMs: 3500 });
         if (cancelled) return;
+        if (res.installed) {
+          setLoaderConnected(res.connected);
+        }
         if (res.connected && res.inDeatAirline && !res.error) {
           setFleetLiveStates(res.liveStates);
           setFleetLoaderAircrafts(res.aircrafts);
@@ -396,9 +404,24 @@ export default function App() {
       }
     };
 
+    const probeLoader = async () => {
+      if (!isOnDeatLoaderOrigin()) return;
+      const ping = await pingDeatLoader(1500);
+      if (cancelled) return;
+      if (ping.installed) {
+        setLoaderCanConnect(ping.supportsConnect);
+        setLoaderConnected(ping.connected);
+      }
+    };
+
+    probeLoader();
     pullLiveFleet(false);
 
     const unsubscribe = onDeatLoaderStateChange((state) => {
+      if (state.capabilities && typeof state.capabilities.connect === 'boolean') {
+        setLoaderCanConnect(state.capabilities.connect);
+      }
+      setLoaderConnected(state.connected);
       if (state.connected) {
         pullLiveFleet(false);
       } else {
@@ -421,6 +444,39 @@ export default function App() {
       window.removeEventListener('focus', handleWindowFocus);
     };
   }, []);
+
+  const handleConnectPilops = useCallback(async () => {
+    if (loaderConnecting) return;
+    setLoaderConnecting(true);
+    try {
+      const res = await connectPilopsViaLoader({ force: false, focus: false });
+      if (res.ok && res.connected) {
+        setLoaderConnected(true);
+        pushToast(
+          'success',
+          res.alreadyConnected ? 'Already connected to Pilops.' : 'Connected to Pilops.',
+        );
+        const fleetRes = await fetchDeatFleetFromLoader({ force: true, timeoutMs: 4500 });
+        if (fleetRes.connected && fleetRes.inDeatAirline && !fleetRes.error) {
+          setFleetLiveStates(fleetRes.liveStates);
+          setFleetLoaderAircrafts(fleetRes.aircrafts);
+          setFleetLiveRefreshedAt(fleetRes.fetchedAt ?? Date.now());
+          lastAutoLiveFetchRef.current = Date.now();
+        }
+      } else if (res.closed) {
+        pushToast('info', 'Pilops tab was closed before signing in.');
+      } else if (res.timedOut) {
+        pushToast(
+          'warning',
+          'Timed out waiting for Pilops sign-in. You can finish signing in on the open tab.',
+        );
+      } else if (res.error) {
+        pushToast('warning', res.error);
+      }
+    } finally {
+      setLoaderConnecting(false);
+    }
+  }, [loaderConnecting, pushToast]);
 
   const handleFleetLiveStatesChange = useCallback(
     (states: FleetAircraftLiveState[], fetchedAt: number, roster?: FleetAircraft[]) => {
@@ -3392,6 +3448,9 @@ export default function App() {
         items={liveFleetItems}
         airportByIcao={airportByIcao}
         panelWidth={brandIslandWidth}
+        showConnectButton={loaderCanConnect && !loaderConnected}
+        connecting={loaderConnecting}
+        onConnectPilops={handleConnectPilops}
         hidden={
           sandboxMode ||
           isStagingWorkspace ||

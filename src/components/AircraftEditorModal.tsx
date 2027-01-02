@@ -7,6 +7,7 @@ import {
   Download,
   GitBranch,
   GitMerge,
+  Link2,
   Loader2,
   LogOut,
   Plane,
@@ -46,9 +47,12 @@ import {
   sanitizeFleetPayload,
 } from '../utils/fleetUtils';
 import {
+  connectPilopsViaLoader,
   fetchDeatFleetFromLoader,
+  hasDeatLoaderConnectCapability,
   isOnDeatLoaderOrigin,
   onDeatLoaderStateChange,
+  pingDeatLoader,
 } from '../services/deatLoaderService';
 
 type FleetSortField =
@@ -222,8 +226,10 @@ export function AircraftEditorModal({
   const [loaderState, setLoaderState] = useState<{
     detected: boolean;
     connected: boolean;
+    canConnect: boolean;
     version?: string;
-  }>({ detected: false, connected: false });
+  }>({ detected: false, connected: false, canConnect: false });
+  const [connectingPilops, setConnectingPilops] = useState(false);
   const [loaderNotice, setLoaderNotice] = useState<{
     tone: 'info' | 'warning' | 'error';
     text: string;
@@ -353,7 +359,12 @@ export function AircraftEditorModal({
           return;
         }
 
-        setLoaderState((prev) => ({ ...prev, detected: true, connected: res.connected }));
+        setLoaderState((prev) => ({
+          ...prev,
+          detected: true,
+          connected: res.connected,
+          canConnect: prev.canConnect || hasDeatLoaderConnectCapability(),
+        }));
 
         if (!res.connected) {
           if (!silent) {
@@ -361,7 +372,9 @@ export function AircraftEditorModal({
               tone: 'warning',
               text:
                 res.error ||
-                'DEAT Loader is installed, but you are not signed in to Pilops. Log in via the extension and click Refresh.',
+                (hasDeatLoaderConnectCapability()
+                  ? 'DEAT Loader is installed, but you are not signed in to Pilops. Click "Connect Pilops" to sign in.'
+                  : 'DEAT Loader is installed, but you are not signed in to Pilops. Log in via the extension and click Refresh.'),
             });
           }
           return;
@@ -415,16 +428,51 @@ export function AircraftEditorModal({
   useEffect(() => {
     if (!open) return;
     return onDeatLoaderStateChange((state) => {
-      setLoaderState({
+      setLoaderState((prev) => ({
         detected: true,
         connected: state.connected,
+        canConnect:
+          state.capabilities && typeof state.capabilities.connect === 'boolean'
+            ? state.capabilities.connect
+            : prev.canConnect,
         version: state.version,
-      });
+      }));
       if (state.connected) {
         runLiveRefresh({ force: false, silent: true });
       }
     });
   }, [open, runLiveRefresh]);
+
+  const handleConnectPilops = useCallback(async () => {
+    if (connectingPilops) return;
+    setConnectingPilops(true);
+    setLoaderNotice(null);
+    try {
+      const res = await connectPilopsViaLoader({ force: false, focus: false });
+      if (res.ok && res.connected) {
+        setLoaderState((prev) => ({ ...prev, detected: true, connected: true }));
+        onNotify(
+          'success',
+          res.alreadyConnected ? 'Already connected to Pilops.' : 'Connected to Pilops.',
+        );
+        await runLiveRefresh({ force: true, silent: false });
+      } else if (res.closed) {
+        setLoaderNotice({
+          tone: 'warning',
+          text: 'Pilops tab was closed before signing in.',
+        });
+      } else if (res.timedOut) {
+        setLoaderNotice({
+          tone: 'warning',
+          text: 'Timed out waiting for Pilops sign-in. You can finish signing in on the open tab.',
+        });
+      } else if (res.error) {
+        setLoaderNotice({ tone: 'warning', text: res.error });
+      }
+    } finally {
+      setConnectingPilops(false);
+    }
+  }, [connectingPilops, onNotify, runLiveRefresh]);
 
   // Reset transient modal flags & auto-fetch cached live data (force: false) when opened
   useEffect(() => {
@@ -437,6 +485,16 @@ export function AircraftEditorModal({
     setConfirmBulkDelete(false);
     setSyncRoutesOnPublish(true);
     if (isOnDeatLoaderOrigin()) {
+      pingDeatLoader(1500).then((ping) => {
+        if (ping.installed) {
+          setLoaderState((prev) => ({
+            detected: true,
+            connected: ping.connected,
+            canConnect: ping.supportsConnect,
+            version: ping.version ?? prev.version,
+          }));
+        }
+      });
       runLiveRefresh({ force: false, silent: true });
     }
   }, [open, runLiveRefresh]);
@@ -1301,6 +1359,22 @@ export function AircraftEditorModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {loaderState.canConnect && !loaderState.connected && (
+              <button
+                type="button"
+                disabled={connectingPilops || liveRefreshing || rosterImporting}
+                onClick={handleConnectPilops}
+                className="inline-flex h-9 items-center gap-2 rounded border border-emerald-600/45 bg-emerald-500/10 px-3.5 font-mono text-xs font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-55 transition-colors whitespace-nowrap"
+              >
+                {connectingPilops ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{connectingPilops ? 'Connecting...' : 'Connect Pilops'}</span>
+              </button>
+            )}
+
             <button
               type="button"
               disabled={liveRefreshing || rosterImporting}

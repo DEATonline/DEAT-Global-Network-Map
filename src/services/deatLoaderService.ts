@@ -11,6 +11,8 @@ import { sanitizeFleetLivePayload, sanitizeFleetPayload } from '../utils/fleetUt
 export const DEAT_MAP_ORIGIN = 'https://deatonline.github.io';
 
 export interface DeatLoaderCapabilities {
+  fleet?: boolean;
+  connect?: boolean;
   stands?: boolean;
   [key: string]: unknown;
 }
@@ -56,6 +58,18 @@ export interface DeatLoaderPingResult {
   version?: string;
   capabilities?: DeatLoaderCapabilities;
   supportsStands: boolean;
+  supportsConnect: boolean;
+}
+
+export interface DeatLoaderConnectResult {
+  ok: boolean;
+  edition?: string;
+  connected: boolean;
+  alreadyConnected: boolean;
+  closed: boolean;
+  timedOut: boolean;
+  error: string | null;
+  wrongOrigin?: boolean;
 }
 
 let cachedEdition: string | undefined;
@@ -110,6 +124,10 @@ export function hasDeatLoaderStandsCapability(): boolean {
   if (cachedEdition === 'admin') return true;
   if (cachedCapabilities?.stands === true) return true;
   return false;
+}
+
+export function hasDeatLoaderConnectCapability(): boolean {
+  return cachedCapabilities?.connect === true;
 }
 
 export function parseStandExpiryMs(value: string | number | null | undefined): number | null {
@@ -338,6 +356,7 @@ export function pingDeatLoader(timeoutMs = 1500): Promise<DeatLoaderPingResult> 
       installed: false,
       connected: false,
       supportsStands: false,
+      supportsConnect: false,
     });
   }
 
@@ -353,6 +372,7 @@ export function pingDeatLoader(timeoutMs = 1500): Promise<DeatLoaderPingResult> 
         edition,
         capabilities: cachedCapabilities,
         supportsStands,
+        supportsConnect: hasDeatLoaderConnectCapability(),
       });
     }, timeoutMs);
 
@@ -379,6 +399,8 @@ export function pingDeatLoader(timeoutMs = 1500): Promise<DeatLoaderPingResult> 
           : cachedCapabilities;
       const supportsStands =
         edition === 'admin' || capabilities?.stands === true || hasDeatLoaderStandsCapability();
+      const supportsConnect =
+        capabilities?.connect === true || hasDeatLoaderConnectCapability();
 
       resolve({
         installed: true,
@@ -387,6 +409,7 @@ export function pingDeatLoader(timeoutMs = 1500): Promise<DeatLoaderPingResult> 
         version: typeof msg.version === 'string' ? msg.version : undefined,
         capabilities,
         supportsStands,
+        supportsConnect,
       });
     }
 
@@ -625,6 +648,93 @@ export async function fetchDeatStandsFromLoader({
       payload.companyId = normalizedCompanyId;
     }
     window.postMessage(payload, DEAT_MAP_ORIGIN);
+  });
+}
+
+export function connectPilopsViaLoader({
+  force = false,
+  focus = false,
+  timeoutMs = 130_000,
+}: {
+  force?: boolean;
+  focus?: boolean;
+  timeoutMs?: number;
+} = {}): Promise<DeatLoaderConnectResult> {
+  ensurePassiveMetaListener();
+
+  if (typeof window === 'undefined') {
+    return Promise.resolve({
+      ok: false,
+      connected: false,
+      alreadyConnected: false,
+      closed: false,
+      timedOut: false,
+      error: 'Browser window unavailable.',
+    });
+  }
+
+  if (!isOnDeatLoaderOrigin()) {
+    return Promise.resolve({
+      ok: false,
+      connected: false,
+      alreadyConnected: false,
+      closed: false,
+      timedOut: false,
+      wrongOrigin: true,
+      error: `DEAT Loader only bridges Pilops on ${DEAT_MAP_ORIGIN}.`,
+    });
+  }
+
+  return new Promise((resolve) => {
+    const requestId = `connect-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const timer = window.setTimeout(() => {
+      window.removeEventListener('message', onMessage);
+      resolve({
+        ok: false,
+        edition: readDatasetEdition() ?? cachedEdition,
+        connected: false,
+        alreadyConnected: false,
+        closed: false,
+        timedOut: true,
+        error: 'Timed out waiting for Pilops sign-in. Finish signing in on the open tab.',
+      });
+    }, timeoutMs);
+
+    function onMessage(event: MessageEvent) {
+      if (event.source !== window || event.origin !== DEAT_MAP_ORIGIN) return;
+      const msg = event.data as Record<string, unknown> | null;
+      if (
+        !msg ||
+        msg.source !== 'deat-loader-extension' ||
+        msg.type !== 'DEAT_MAP_CONNECT_RESULT'
+      ) {
+        return;
+      }
+      if (msg.requestId !== requestId) return;
+
+      window.clearTimeout(timer);
+      window.removeEventListener('message', onMessage);
+      updateCachedLoaderMeta(msg);
+
+      resolve({
+        ok: Boolean(msg.ok),
+        edition:
+          typeof msg.edition === 'string' && msg.edition.trim()
+            ? msg.edition.trim().toLowerCase()
+            : readDatasetEdition() ?? cachedEdition,
+        connected: Boolean(msg.connected),
+        alreadyConnected: Boolean(msg.alreadyConnected),
+        closed: Boolean(msg.closed),
+        timedOut: Boolean(msg.timedOut),
+        error: typeof msg.error === 'string' && msg.error.trim() ? msg.error.trim() : null,
+      });
+    }
+
+    window.addEventListener('message', onMessage);
+    window.postMessage(
+      { source: 'deat-map-app', type: 'DEAT_MAP_CONNECT', requestId, force, focus },
+      DEAT_MAP_ORIGIN,
+    );
   });
 }
 

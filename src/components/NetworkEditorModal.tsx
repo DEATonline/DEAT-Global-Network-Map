@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Download,
   GitBranch,
+  Link2,
+  Loader2,
   Lock,
   LogOut,
   MapPin,
@@ -45,8 +47,11 @@ import {
   resolveFleetForRoute,
 } from '../utils/fleetUtils';
 import {
+  connectPilopsViaLoader,
   fetchDeatStandsFromLoader,
+  hasDeatLoaderConnectCapability,
   onDeatLoaderStateChange,
+  pingDeatLoader,
 } from '../services/deatLoaderService';
 import {
   formatStandExpiryDisplay,
@@ -189,6 +194,9 @@ export function NetworkEditorModal({
   const [standsSupported, setStandsSupported] = useState(false);
   const [standsLoaded, setStandsLoaded] = useState(false);
   const [standsLoading, setStandsLoading] = useState(false);
+  const [standsCanConnect, setStandsCanConnect] = useState(false);
+  const [standsConnected, setStandsConnected] = useState(false);
+  const [standsConnecting, setStandsConnecting] = useState(false);
   const [standsPopover, setStandsPopover] = useState<{
     icao: string;
     city: string;
@@ -245,6 +253,10 @@ export function NetworkEditorModal({
         const res = await fetchDeatStandsFromLoader({ force, timeoutMs: 4500 });
         if (cancelled) return;
         setStandsSupported(res.supported);
+        setStandsCanConnect(hasDeatLoaderConnectCapability());
+        if (res.installed) {
+          setStandsConnected(res.connected);
+        }
         if (res.supported && res.connected && !res.error) {
           setStandsByAirport(res.byAirport);
           setStandsLoaded(true);
@@ -256,10 +268,21 @@ export function NetworkEditorModal({
       }
     };
 
+    pingDeatLoader(1500).then((ping) => {
+      if (cancelled || !ping.installed) return;
+      setStandsSupported(ping.supportsStands);
+      setStandsCanConnect(ping.supportsConnect);
+      setStandsConnected(ping.connected);
+    });
     pullStands(false);
 
     const unsubscribe = onDeatLoaderStateChange((state) => {
       const canStands = state.edition === 'admin' || state.capabilities?.stands === true;
+      setStandsSupported(canStands);
+      if (state.capabilities && typeof state.capabilities.connect === 'boolean') {
+        setStandsCanConnect(state.capabilities.connect);
+      }
+      setStandsConnected(state.connected);
       if (canStands && state.connected) {
         pullStands(false);
       } else if (!state.connected) {
@@ -590,6 +613,10 @@ export function NetworkEditorModal({
     try {
       const res = await fetchDeatStandsFromLoader({ force: true, timeoutMs: 5000 });
       setStandsSupported(res.supported);
+      setStandsCanConnect(hasDeatLoaderConnectCapability());
+      if (res.installed) {
+        setStandsConnected(res.connected);
+      }
       if (res.supported && res.connected && !res.error) {
         setStandsByAirport(res.byAirport);
         setStandsLoaded(true);
@@ -600,6 +627,33 @@ export function NetworkEditorModal({
       onNotify('warning', 'Could not refresh stands from DEAT Loader.');
     } finally {
       setStandsLoading(false);
+    }
+  };
+
+  const handleConnectPilopsForStands = async () => {
+    if (standsConnecting) return;
+    setStandsConnecting(true);
+    try {
+      const res = await connectPilopsViaLoader({ force: false, focus: false });
+      if (res.ok && res.connected) {
+        setStandsConnected(true);
+        onNotify(
+          'success',
+          res.alreadyConnected ? 'Already connected to Pilops.' : 'Connected to Pilops.',
+        );
+        await handleRefreshStands();
+      } else if (res.closed) {
+        onNotify('info', 'Pilops tab was closed before signing in.');
+      } else if (res.timedOut) {
+        onNotify(
+          'warning',
+          'Timed out waiting for Pilops sign-in. You can finish signing in on the open tab.',
+        );
+      } else if (res.error) {
+        onNotify('warning', res.error);
+      }
+    } finally {
+      setStandsConnecting(false);
     }
   };
 
@@ -1319,6 +1373,22 @@ export function NetworkEditorModal({
                       ({draft.airports.length})
                     </span>
                   </h3>
+                  {standsSupported && standsCanConnect && !standsConnected && (
+                    <button
+                      type="button"
+                      onClick={handleConnectPilopsForStands}
+                      disabled={standsConnecting}
+                      title="Connect Pilops via DEAT Loader to load airport stands"
+                      className="inline-flex h-5 items-center gap-1 rounded border border-emerald-600/45 bg-emerald-500/10 px-1.5 font-mono text-[9.5px] font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-55"
+                    >
+                      {standsConnecting ? (
+                        <Loader2 className="h-2.5 w-2.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Link2 className="h-2.5 w-2.5" aria-hidden="true" />
+                      )}
+                      <span>{standsConnecting ? 'Connecting...' : 'Connect Pilops'}</span>
+                    </button>
+                  )}
                   {standsSupported && (
                     <button
                       type="button"

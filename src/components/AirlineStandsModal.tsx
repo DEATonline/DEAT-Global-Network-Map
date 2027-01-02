@@ -3,6 +3,8 @@ import {
   AlertTriangle,
   Building2,
   Clock,
+  Link2,
+  Loader2,
   RefreshCw,
   Search,
   X,
@@ -16,10 +18,13 @@ import {
 } from '../types/network';
 import { formatCityName } from '../utils/networkUtils';
 import {
+  connectPilopsViaLoader,
   fetchDeatStandsFromLoader,
+  hasDeatLoaderConnectCapability,
   isOnDeatLoaderOrigin,
   onDeatLoaderStateChange,
   parseStandExpiryMs,
+  pingDeatLoader,
 } from '../services/deatLoaderService';
 import {
   ExternalAirportInfo,
@@ -77,6 +82,9 @@ export function AirlineStandsModal({
   const [loading, setLoading] = useState(false);
   const [loaderError, setLoaderError] = useState<string | null>(null);
   const [loaderSupported, setLoaderSupported] = useState<boolean | null>(null);
+  const [loaderCanConnect, setLoaderCanConnect] = useState(false);
+  const [loaderConnected, setLoaderConnected] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   const [loaded, setLoaded] = useState<LoadedAirlineStands | null>(null);
   const [externalAirports, setExternalAirports] = useState<Record<string, ExternalAirportInfo>>({});
   const [resolvingAirports, setResolvingAirports] = useState(false);
@@ -85,8 +93,8 @@ export function AirlineStandsModal({
   const [viewMode, setViewMode] = useState<'airports' | 'stands'>('airports');
   const [searchQuery, setSearchQuery] = useState('');
   const [sizeFilter, setSizeFilter] = useState<'ALL' | StandSize>('ALL');
-  const [airportSortKey, setAirportSortKey] = useState<AirportSortKey>('total');
-  const [airportSortDir, setAirportSortDir] = useState<'asc' | 'desc'>('desc');
+  const [airportSortKey, setAirportSortKey] = useState<AirportSortKey>('nextExpiry');
+  const [airportSortDir, setAirportSortDir] = useState<'asc' | 'desc'>('asc');
   const [standSortKey, setStandSortKey] = useState<StandSortKey>('expiresAt');
   const [standSortDir, setStandSortDir] = useState<'asc' | 'desc'>('asc');
 
@@ -195,6 +203,10 @@ export function AirlineStandsModal({
       }
 
       setLoaderSupported(res.supported);
+      setLoaderCanConnect(hasDeatLoaderConnectCapability());
+      if (res.installed) {
+        setLoaderConnected(res.connected);
+      }
 
       if (!res.supported) {
         if (!opts.silentIfMissing) {
@@ -214,8 +226,9 @@ export function AirlineStandsModal({
       }
 
       if (!res.connected) {
-        const msg =
-          'DEAT Loader is installed, but not connected to Pilops. Sign in via the extension and try again.';
+        const msg = hasDeatLoaderConnectCapability()
+          ? 'DEAT Loader is installed, but not connected to Pilops. Click "Connect Pilops" to sign in.'
+          : 'DEAT Loader is installed, but not connected to Pilops. Sign in via the extension and try again.';
         setLoaderError(msg);
         return;
       }
@@ -268,6 +281,16 @@ export function AirlineStandsModal({
       return;
     }
 
+    const probeConnect = async () => {
+      const ping = await pingDeatLoader(1500);
+      if (ping.installed) {
+        setLoaderSupported(ping.supportsStands);
+        setLoaderCanConnect(ping.supportsConnect);
+        setLoaderConnected(ping.connected);
+      }
+    };
+    probeConnect();
+
     if (!loaded) {
       runFetch({ silentIfMissing: true });
     }
@@ -275,6 +298,10 @@ export function AirlineStandsModal({
     const unsubscribe = onDeatLoaderStateChange((state) => {
       const canStands = state.edition === 'admin' || state.capabilities?.stands === true;
       setLoaderSupported(canStands);
+      if (state.capabilities && typeof state.capabilities.connect === 'boolean') {
+        setLoaderCanConnect(state.capabilities.connect);
+      }
+      setLoaderConnected(state.connected);
     });
 
     return () => {
@@ -282,6 +309,36 @@ export function AirlineStandsModal({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  const handleConnectPilops = async () => {
+    if (connecting) return;
+    setConnecting(true);
+    setLoaderError(null);
+    try {
+      const res = await connectPilopsViaLoader({ force: false, focus: false });
+      if (res.ok && res.connected) {
+        setLoaderConnected(true);
+        onNotify(
+          'success',
+          res.alreadyConnected ? 'Already connected to Pilops.' : 'Connected to Pilops.',
+        );
+        await runFetch({
+          companyId: companyIdInput.trim() || loaded?.companyId || undefined,
+          force: true,
+        });
+      } else if (res.closed) {
+        setLoaderError('Pilops tab was closed before signing in.');
+      } else if (res.timedOut) {
+        setLoaderError(
+          'Timed out waiting for Pilops sign-in. You can finish signing in on the open tab.',
+        );
+      } else if (res.error) {
+        setLoaderError(res.error);
+      }
+    } finally {
+      setConnecting(false);
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -618,6 +675,22 @@ export function AirlineStandsModal({
             >
               DEAT Airlines
             </button>
+
+            {loaderCanConnect && !loaderConnected && (
+              <button
+                type="button"
+                disabled={connecting}
+                onClick={handleConnectPilops}
+                className="inline-flex h-9 items-center gap-1.5 rounded border border-emerald-600/45 bg-emerald-500/10 px-3 font-mono text-[11px] font-semibold text-emerald-800 dark:text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-55 whitespace-nowrap"
+              >
+                {connecting ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>{connecting ? 'Connecting...' : 'Connect Pilops'}</span>
+              </button>
+            )}
 
             {loaded && (
               <button
